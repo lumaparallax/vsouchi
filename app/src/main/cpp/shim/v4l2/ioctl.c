@@ -52,62 +52,7 @@
 #define MAX_EVENTS_PER_FD 16
 #define MAX_SUBS_PER_FD 16
 
-#define MAX_VSOUCHI_MINORS 64
-
-extern int g_shim_memfds[16];
-extern int g_vsouchi_fd_flags[1024];
-extern int g_vsouchi_fd_minor[1024];
-
-extern int safe_write(int fd, const void *buf, size_t count);
-extern int safe_read(int fd, void *buf, size_t count);
-
-static int g_prio_owner_fd = -1;
-static enum v4l2_priority g_current_prio = V4L2_PRIORITY_DEFAULT;
-
-typedef struct {
-    volatile int is_streaming;
-    int buffer_owner_fd;
-    enum v4l2_priority current_prio;
-    int prio_owner_fd;
-} vSouchiDeviceNode;
-
-static vSouchiDeviceNode g_nodes[MAX_VSOUCHI_MINORS];
-static int g_nodes_initialized = 0;
-
-static inline int get_minor(int fd) {
-    if (!g_nodes_initialized) {
-        for (int i = 0; i < MAX_VSOUCHI_MINORS; i++) {
-            g_nodes[i].buffer_owner_fd = -1;
-            g_nodes[i].prio_owner_fd = -1;
-            g_nodes[i].current_prio = V4L2_PRIORITY_DEFAULT;
-            g_nodes[i].is_streaming = 0;
-        }
-        g_nodes_initialized = 1;
-    }
-    if (fd >= 0 && fd < 1024) return g_vsouchi_fd_minor[fd];
-    return 0;
-}
-
-int shim_v4l2_check_and_clear_buffer_owner(int fd) {
-    if (fd < 0 || fd >= 1024) return 0;
-    int minor = get_minor(fd);
-    if (g_nodes[minor].buffer_owner_fd == fd) {
-        int was_streaming = g_nodes[minor].is_streaming;
-        g_nodes[minor].buffer_owner_fd = -1;
-        g_nodes[minor].is_streaming = 0;
-        return was_streaming;
-    }
-    return 0;
-}
-
-void shim_v4l2_reset_nodes(void) {
-    for (int i = 0; i < MAX_VSOUCHI_MINORS; i++) {
-        g_nodes[i].buffer_owner_fd = -1;
-        g_nodes[i].prio_owner_fd = -1;
-        g_nodes[i].current_prio = V4L2_PRIORITY_DEFAULT;
-        g_nodes[i].is_streaming = 0;
-    }
-}
+extern int g_vsouchi_fd_flags[MAX_SHIM_FDS];
 
 typedef struct {
     uint32_t id;
@@ -191,10 +136,14 @@ static int shim_v4l2_subscribe_event(int fd, struct v4l2_event_subscription *sub
             ev->id = sub->id;
             ev->u.ctrl.changes = V4L2_EVENT_CTRL_CH_VALUE;
 
-            uint32_t qid = sub->id;
-            IpcControlPayload resp;
-            if (shim_ipc_transaction(CMD_G_CTRL, &qid, sizeof(uint32_t), &resp, sizeof(resp)) == 0) {
-                ev->u.ctrl.value = resp.value;
+            ShimHandle *h = shim_get_handle(fd);
+            if (h) {
+                uint32_t qid = sub->id;
+                IpcControlPayload resp;
+                if (shim_ipc_transaction(h, CMD_G_CTRL, &qid, sizeof(uint32_t), &resp, sizeof(resp)) == 0) {
+                    ev->u.ctrl.value = resp.value;
+                }
+                shim_put_handle(h);
             }
 
             struct timespec ts;
@@ -274,7 +223,7 @@ static int shim_v4l2_dqevent(int fd, struct v4l2_event *ev) {
     return 0;
 }
 
-int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
+static int shim_v4l2_handle_ioctl_with_handle(int fd, ShimHandle *h, int request, void *arg) {
     uint32_t req_clean = (uint32_t)request;
 
     if (req_clean == (uint32_t)VIDIOC_G_STD || req_clean == (uint32_t)VIDIOC_S_STD ||
@@ -295,7 +244,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
     if (req_clean == (uint32_t)VIDIOC_QUERYCAP) {
         CHECK_ARG();
         IpcV4l2Caps ipc_caps;
-        if (shim_ipc_transaction(CMD_GET_CAPS, NULL, 0, &ipc_caps, sizeof(IpcV4l2Caps)) != 0) return -1;
+        if (shim_ipc_transaction(h, CMD_GET_CAPS, NULL, 0, &ipc_caps, sizeof(IpcV4l2Caps)) != 0) return -1;
 
         struct v4l2_capability *cap = (struct v4l2_capability *)arg;
         memset(cap, 0, sizeof(*cap));
@@ -317,7 +266,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         ipc_req.index = inp->index;
 
         IpcV4l2Input ipc_reply;
-        if (shim_ipc_transaction(CMD_ENUM_INPUT, &ipc_req, sizeof(ipc_req), &ipc_reply, sizeof(ipc_reply)) != 0) {
+        if (shim_ipc_transaction(h, CMD_ENUM_INPUT, &ipc_req, sizeof(ipc_req), &ipc_reply, sizeof(ipc_reply)) != 0) {
             return -1;
         }
 
@@ -333,7 +282,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         int *index = (int *)arg;
 
         uint32_t active_idx = 0;
-        if (shim_ipc_transaction(CMD_G_INPUT, NULL, 0, &active_idx, sizeof(uint32_t)) != 0) {
+        if (shim_ipc_transaction(h, CMD_G_INPUT, NULL, 0, &active_idx, sizeof(uint32_t)) != 0) {
             return -1;
         }
 
@@ -351,7 +300,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
 
         uint32_t target_idx = (uint32_t)*index;
         int32_t ack = 0;
-        if (shim_ipc_transaction(CMD_S_INPUT, &target_idx, sizeof(uint32_t), &ack, sizeof(int32_t)) != 0) {
+        if (shim_ipc_transaction(h, CMD_S_INPUT, &target_idx, sizeof(uint32_t), &ack, sizeof(int32_t)) != 0) {
             return -1;
         }
 
@@ -367,7 +316,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         }
         IpcV4l2CropCap ipc_req = { .type = crop->type };
 
-        if (shim_ipc_transaction(CMD_CROPCAP, &ipc_req, sizeof(IpcV4l2CropCap), &ipc_req, sizeof(IpcV4l2CropCap)) != 0) return -1;
+        if (shim_ipc_transaction(h, CMD_CROPCAP, &ipc_req, sizeof(IpcV4l2CropCap), &ipc_req, sizeof(IpcV4l2CropCap)) != 0) return -1;
 
         crop->bounds.left = ipc_req.bounds_left;
         crop->bounds.top = ipc_req.bounds_top;
@@ -400,7 +349,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
             ipc_req.fps_denominator = parm->parm.capture.timeperframe.denominator;
         }
 
-        if (shim_ipc_transaction(cmd, &ipc_req, sizeof(IpcV4l2StreamParm), &ipc_req, sizeof(IpcV4l2StreamParm)) != 0) return -1;
+        if (shim_ipc_transaction(h, cmd, &ipc_req, sizeof(IpcV4l2StreamParm), &ipc_req, sizeof(IpcV4l2StreamParm)) != 0) return -1;
 
         memset(parm, 0, sizeof(*parm));
         parm->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -415,7 +364,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         struct v4l2_fmtdesc *f = (struct v4l2_fmtdesc *)arg;
         IpcV4l2FmtDesc ipc_req = { .index = f->index, .type = f->type };
 
-        if (shim_ipc_transaction(CMD_ENUM_FMT, &ipc_req, sizeof(IpcV4l2FmtDesc), &ipc_req, sizeof(IpcV4l2FmtDesc)) != 0) {
+        if (shim_ipc_transaction(h, CMD_ENUM_FMT, &ipc_req, sizeof(IpcV4l2FmtDesc), &ipc_req, sizeof(IpcV4l2FmtDesc)) != 0) {
             return -1;
         }
 
@@ -450,7 +399,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         void* payload_ptr = (cmd == CMD_G_FMT) ? NULL : &send_fmt;
         size_t payload_sz = (cmd == CMD_G_FMT) ? 0 : sizeof(IpcV4l2Format);
 
-        if (shim_ipc_transaction(cmd, payload_ptr, payload_sz, &ipc_fmt, sizeof(IpcV4l2Format)) != 0) return -1;
+        if (shim_ipc_transaction(h, cmd, payload_ptr, payload_sz, &ipc_fmt, sizeof(IpcV4l2Format)) != 0) return -1;
 
         f->fmt.pix.width = ipc_fmt.width;
         f->fmt.pix.height = ipc_fmt.height;
@@ -474,7 +423,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         ipc_req.index = fsize->index;
         ipc_req.pixel_format = fsize->pixel_format;
 
-        if (shim_ipc_transaction(CMD_ENUM_FRAMESIZES, &ipc_req, sizeof(IpcV4l2FrmSizeEnum), &ipc_req, sizeof(IpcV4l2FrmSizeEnum)) != 0) return -1;
+        if (shim_ipc_transaction(h, CMD_ENUM_FRAMESIZES, &ipc_req, sizeof(IpcV4l2FrmSizeEnum), &ipc_req, sizeof(IpcV4l2FrmSizeEnum)) != 0) return -1;
         if (ipc_req.width == 0) { errno = EINVAL; return -1; }
 
         fsize->type = ipc_req.type;
@@ -494,7 +443,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         ipc_req.width = fival->width;
         ipc_req.height = fival->height;
 
-        if (shim_ipc_transaction(CMD_ENUM_FRAMEINTERVALS, &ipc_req, sizeof(IpcV4l2FrmIvalEnum), &ipc_req, sizeof(IpcV4l2FrmIvalEnum)) != 0) return -1;
+        if (shim_ipc_transaction(h, CMD_ENUM_FRAMEINTERVALS, &ipc_req, sizeof(IpcV4l2FrmIvalEnum), &ipc_req, sizeof(IpcV4l2FrmIvalEnum)) != 0) return -1;
         if (ipc_req.fps_numerator == 0) { errno = EINVAL; return -1; }
 
         fival->type = ipc_req.type;
@@ -513,27 +462,20 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
             return -1;
         }
 
-        int minor = get_minor(fd);
-
-        if (g_nodes[minor].buffer_owner_fd != -1 && g_nodes[minor].buffer_owner_fd != fd) {
-            /* If the recorded owner descriptor was closed without explicit release, reclaim ownership */
-            if (fcntl(g_nodes[minor].buffer_owner_fd, F_GETFD) == -1 && errno == EBADF) {
-                g_nodes[minor].buffer_owner_fd = -1;
-                g_nodes[minor].is_streaming = 0;
-            } else {
-                errno = EBUSY;
-                return -1;
-            }
-        }
-
         IpcV4l2ReqBufs ipc_req;
         memset(&ipc_req, 0, sizeof(IpcV4l2ReqBufs));
         ipc_req.count = req->count;
         ipc_req.type = req->type;
         ipc_req.memory = req->memory;
 
-        pthread_mutex_lock(&g_ipc_mutex);
-        shim_clear_memfds();
+        pthread_mutex_lock(&h->lock);
+        if (h->broker_fd < 0) {
+            pthread_mutex_unlock(&h->lock);
+            errno = ENODEV;
+            return -1;
+        }
+
+        shim_clear_handle_memfds(h);
 
         uint32_t cmd = CMD_REQBUFS;
         struct iovec iov[2] = { { &cmd, sizeof(uint32_t) }, { &ipc_req, sizeof(IpcV4l2ReqBufs) } };
@@ -542,26 +484,29 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         msg.msg_iov = iov;
         msg.msg_iovlen = 2;
 
-        if (sendmsg(g_broker_fd, &msg, MSG_NOSIGNAL) <= 0) {
-            pthread_mutex_unlock(&g_ipc_mutex);
-            errno = ENODEV; return -1;
+        if (sendmsg(h->broker_fd, &msg, MSG_NOSIGNAL) <= 0) {
+            pthread_mutex_unlock(&h->lock);
+            errno = ENODEV;
+            return -1;
         }
 
         int32_t ipc_status = 0;
-        if (safe_read(g_broker_fd, &ipc_status, sizeof(int32_t)) <= 0) {
-            pthread_mutex_unlock(&g_ipc_mutex);
-            errno = ENODEV; return -1;
+        if (handle_safe_read(h, &ipc_status, sizeof(int32_t)) <= 0) {
+            pthread_mutex_unlock(&h->lock);
+            errno = ENODEV;
+            return -1;
         }
 
         if (ipc_status < 0) {
-            pthread_mutex_unlock(&g_ipc_mutex);
+            pthread_mutex_unlock(&h->lock);
             errno = -ipc_status;
             return -1;
         }
 
-        if (safe_read(g_broker_fd, &ipc_req, sizeof(IpcV4l2ReqBufs)) <= 0) {
-            pthread_mutex_unlock(&g_ipc_mutex);
-            errno = EIO; return -1;
+        if (handle_safe_read(h, &ipc_req, sizeof(IpcV4l2ReqBufs)) <= 0) {
+            pthread_mutex_unlock(&h->lock);
+            errno = EIO;
+            return -1;
         }
 
         req->count = ipc_req.count;
@@ -572,17 +517,28 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
 
         for (uint32_t i = 0; i < ipc_req.count; i++) {
             char ack = 'R';
-            safe_write(g_broker_fd, &ack, 1);
-            int received_fd = recv_single_fd(g_broker_fd);
-            if (received_fd >= 0) {
-                g_shim_memfds[i] = received_fd;
+            if (handle_safe_write(h, &ack, 1) < 0) {
+                pthread_mutex_unlock(&h->lock);
+                errno = ENODEV;
+                return -1;
+            }
+            int received_fd = recv_single_fd(h->broker_fd);
+            if (received_fd >= 0 && i < MAX_SHIM_MEMFDS) {
+                h->memfds[i] = received_fd;
+            } else if (received_fd >= 0) {
+                if (real_close) real_close(received_fd);
+                else close(received_fd);
             }
         }
 
         if (ipc_req.count > 0) {
             char ack = 'R';
-            safe_write(g_broker_fd, &ack, 1);
-            int ev_fd = recv_single_fd(g_broker_fd);
+            if (handle_safe_write(h, &ack, 1) < 0) {
+                pthread_mutex_unlock(&h->lock);
+                errno = ENODEV;
+                return -1;
+            }
+            int ev_fd = recv_single_fd(h->broker_fd);
             if (ev_fd >= 0) {
                 if (real_dup2) real_dup2(ev_fd, fd);
                 else dup2(ev_fd, fd);
@@ -600,12 +556,8 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
                 if (real_close) real_close(ev_fd);
                 else close(ev_fd);
             }
-            g_nodes[minor].buffer_owner_fd = fd;
-        } else {
-            g_nodes[minor].buffer_owner_fd = -1;
-            g_nodes[minor].is_streaming = 0;
         }
-        pthread_mutex_unlock(&g_ipc_mutex);
+        pthread_mutex_unlock(&h->lock);
         return 0;
     }
 
@@ -623,7 +575,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         ipc_req.type = buf->type;
         ipc_req.memory = V4L2_MEMORY_MMAP;
 
-        if (shim_ipc_transaction(CMD_QUERYBUF, &ipc_req, sizeof(IpcV4l2Buffer), &ipc_req, sizeof(IpcV4l2Buffer)) != 0) return -1;
+        if (shim_ipc_transaction(h, CMD_QUERYBUF, &ipc_req, sizeof(IpcV4l2Buffer), &ipc_req, sizeof(IpcV4l2Buffer)) != 0) return -1;
         if (ipc_req.length == 0) { errno = EINVAL; return -1; }
 
         buf->length = ipc_req.length;
@@ -659,7 +611,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         ipc_req.type = buf->type;
         ipc_req.memory = buf->memory;
 
-        if (shim_ipc_transaction(CMD_QBUF, &ipc_req, sizeof(IpcV4l2Buffer), &ipc_req, sizeof(IpcV4l2Buffer)) != 0) return -1;
+        if (shim_ipc_transaction(h, CMD_QBUF, &ipc_req, sizeof(IpcV4l2Buffer), &ipc_req, sizeof(IpcV4l2Buffer)) != 0) return -1;
 
         buf->flags = ipc_req.flags;
         buf->bytesused = 0;
@@ -679,9 +631,9 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
             return -1;
         }
 
-        int minor = get_minor(fd);
-
-        if (!g_nodes[minor].is_streaming) {
+        int32_t is_streaming = 0;
+        if (shim_ipc_transaction(h, CMD_POLL, NULL, 0, &is_streaming, sizeof(int32_t)) != 0) return -1;
+        if (!is_streaming) {
             errno = EINVAL;
             return -1;
         }
@@ -697,8 +649,8 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         pfds[0].events = POLLIN;
 
         int num_pfds = 1;
-        if (g_broker_fd >= 0) {
-            pfds[1].fd = g_broker_fd;
+        if (h->broker_fd >= 0) {
+            pfds[1].fd = h->broker_fd;
             pfds[1].events = POLLHUP | POLLERR | POLLRDHUP;
             num_pfds = 2;
         }
@@ -728,7 +680,9 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         uint64_t ev_drain = 0;
         read(fd, &ev_drain, sizeof(ev_drain));
 
-        if (!g_nodes[minor].is_streaming) {
+        is_streaming = 0;
+        if (shim_ipc_transaction(h, CMD_POLL, NULL, 0, &is_streaming, sizeof(int32_t)) != 0) return -1;
+        if (!is_streaming) {
             errno = EINVAL;
             return -1;
         }
@@ -738,7 +692,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         ipc_req.type = buf->type;
         ipc_req.memory = buf->memory;
 
-        if (shim_ipc_transaction(CMD_DQBUF, &ipc_req, sizeof(IpcV4l2Buffer), &ipc_req, sizeof(IpcV4l2Buffer)) != 0) return -1;
+        if (shim_ipc_transaction(h, CMD_DQBUF, &ipc_req, sizeof(IpcV4l2Buffer), &ipc_req, sizeof(IpcV4l2Buffer)) != 0) return -1;
         if (ipc_req.length == 0xFFFFFFFF) { errno = EINVAL; return -1; }
 
         buf->index = ipc_req.index;
@@ -771,16 +725,10 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
             return -1;
         }
 
-        int minor = get_minor(fd);
         uint32_t cmd = (req_clean == (uint32_t)VIDIOC_STREAMON) ? CMD_STREAMON : CMD_STREAMOFF;
 
-        /* If turning stream off, mark state immediately so any concurrently waking DQBUF aborts */
-        if (cmd == CMD_STREAMOFF) {
-            g_nodes[minor].is_streaming = 0;
-        }
-
         char ack;
-        if (shim_ipc_transaction(cmd, type, sizeof(int), &ack, 1) != 0) return -1;
+        if (shim_ipc_transaction(h, cmd, type, sizeof(int), &ack, 1) != 0) return -1;
 
         if (cmd == CMD_STREAMON) {
             struct pollfd pfd = { .fd = fd, .events = POLLIN };
@@ -788,7 +736,6 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
                 uint64_t ev_drain = 0;
                 read(fd, &ev_drain, sizeof(ev_drain));
             }
-            g_nodes[minor].is_streaming = 1;
         }
         return 0;
     }
@@ -800,7 +747,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         struct v4l2_queryctrl response;
         memset(&response, 0, sizeof(response));
 
-        if (shim_ipc_transaction(CMD_QUERYCTRL, &req_id, sizeof(uint32_t), &response, sizeof(struct v4l2_queryctrl)) != 0) return -1;
+        if (shim_ipc_transaction(h, CMD_QUERYCTRL, &req_id, sizeof(uint32_t), &response, sizeof(struct v4l2_queryctrl)) != 0) return -1;
         if (response.id == 0) { errno = EINVAL; return -1; }
 
         memcpy(ctrl, &response, sizeof(struct v4l2_queryctrl));
@@ -816,7 +763,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         IpcControlPayload response;
         memset(&response, 0, sizeof(response));
 
-        if (shim_ipc_transaction(CMD_G_CTRL, &req_id, sizeof(uint32_t), &response, sizeof(IpcControlPayload)) != 0) return -1;
+        if (shim_ipc_transaction(h, CMD_G_CTRL, &req_id, sizeof(uint32_t), &response, sizeof(IpcControlPayload)) != 0) return -1;
         if (response.id == 0) { errno = EINVAL; return -1; }
 
         ctrl->value = response.value;
@@ -830,7 +777,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
 
         IpcControlPayload payload = { .id = ctrl->id, .value = ctrl->value };
         int32_t ack = 0;
-        if (shim_ipc_transaction(CMD_S_CTRL, &payload, sizeof(IpcControlPayload), &ack, sizeof(int32_t)) != 0) return -1;
+        if (shim_ipc_transaction(h, CMD_S_CTRL, &payload, sizeof(IpcControlPayload), &ack, sizeof(int32_t)) != 0) return -1;
         return 0;
     }
 
@@ -898,7 +845,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
                 IpcControlPayload response;
                 memset(&response, 0, sizeof(response));
 
-                if (shim_ipc_transaction(CMD_G_CTRL, &req_id, sizeof(uint32_t), &response, sizeof(IpcControlPayload)) != 0) {
+                if (shim_ipc_transaction(h, CMD_G_CTRL, &req_id, sizeof(uint32_t), &response, sizeof(IpcControlPayload)) != 0) {
                     ext->error_idx = (req_clean == (uint32_t)VIDIOC_TRY_EXT_CTRLS) ? i : ext->count;
                     return -1;
                 }
@@ -907,7 +854,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
             else if (req_clean == (uint32_t)VIDIOC_S_EXT_CTRLS) {
                 IpcControlPayload payload = { .id = ctrl->id, .value = ctrl->value };
                 int32_t ack = 0;
-                if (shim_ipc_transaction(CMD_S_CTRL, &payload, sizeof(IpcControlPayload), &ack, sizeof(int32_t)) != 0) {
+                if (shim_ipc_transaction(h, CMD_S_CTRL, &payload, sizeof(IpcControlPayload), &ack, sizeof(int32_t)) != 0) {
                     ext->error_idx = ext->count;
                     return -1;
                 }
@@ -921,26 +868,17 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
     if (req_clean == (uint32_t)VIDIOC_G_PRIORITY) {
         CHECK_ARG();
         enum v4l2_priority *prio = (enum v4l2_priority *)arg;
-        *prio = g_current_prio;
+        uint32_t cur_prio = V4L2_PRIORITY_DEFAULT;
+        if (shim_ipc_transaction(h, CMD_G_PRIORITY, NULL, 0, &cur_prio, sizeof(uint32_t)) != 0) return -1;
+        *prio = (enum v4l2_priority)cur_prio;
         return 0;
     }
 
     if (req_clean == (uint32_t)VIDIOC_S_PRIORITY) {
         CHECK_ARG();
         enum v4l2_priority *prio = (enum v4l2_priority *)arg;
-        if (*prio != V4L2_PRIORITY_INTERACTIVE && *prio != V4L2_PRIORITY_DEFAULT &&
-            *prio != V4L2_PRIORITY_BACKGROUND && *prio != V4L2_PRIORITY_RECORD) {
-            errno = EINVAL;
-            return -1;
-        }
-
-        if (g_current_prio == V4L2_PRIORITY_RECORD && g_prio_owner_fd != fd && *prio != V4L2_PRIORITY_RECORD) {
-            errno = EBUSY;
-            return -1;
-        }
-
-        g_current_prio = *prio;
-        g_prio_owner_fd = fd;
+        uint32_t req_prio = (uint32_t)*prio;
+        if (shim_ipc_transaction(h, CMD_S_PRIORITY, &req_prio, sizeof(uint32_t), NULL, 0) != 0) return -1;
         return 0;
     }
 
@@ -952,7 +890,7 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
         struct v4l2_queryctrl qc;
         memset(&qc, 0, sizeof(qc));
 
-        if (shim_ipc_transaction(CMD_QUERYCTRL, &req_id, sizeof(uint32_t), &qc, sizeof(struct v4l2_queryctrl)) != 0) return -1;
+        if (shim_ipc_transaction(h, CMD_QUERYCTRL, &req_id, sizeof(uint32_t), &qc, sizeof(struct v4l2_queryctrl)) != 0) return -1;
         if (qc.id == 0) { errno = EINVAL; return -1; }
 
         memset(qec, 0, sizeof(*qec));
@@ -1016,4 +954,15 @@ int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
 
     errno = ENOTTY;
     return -1;
+}
+
+int shim_v4l2_handle_ioctl(int fd, int request, void *arg) {
+    ShimHandle *h = shim_get_handle(fd);
+    if (!h) {
+        errno = EBADF;
+        return -1;
+    }
+    int res = shim_v4l2_handle_ioctl_with_handle(fd, h, request, arg);
+    shim_put_handle(h);
+    return res;
 }

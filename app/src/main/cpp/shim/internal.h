@@ -11,22 +11,35 @@
 #include <sys/stat.h>
 #include <poll.h>
 #include <sys/select.h>
+
 #include <dirent.h>
 #include <pthread.h>
 
-extern int g_vsouchi_fds[1024];
-extern int g_vsouchi_fd_minor[1024];
-extern int g_vsouchi_fd_flags[1024];
-extern int g_broker_fd;
-extern pthread_mutex_t g_ipc_mutex;
+#define MAX_SHIM_FDS 1024
+#define MAX_SHIM_MEMFDS 16
 
-int shim_v4l2_check_and_clear_buffer_owner(int fd);
-void shim_v4l2_reset_nodes(void);
-int shim_ipc_transaction(uint32_t cmd, const void* req_payload, size_t req_sz, void* resp_payload, size_t resp_sz);
+typedef struct {
+    int broker_fd;
+    int minor;
+    int refcount;
+    int memfds[MAX_SHIM_MEMFDS];
+    pthread_mutex_t lock;
+} ShimHandle;
+
+extern int g_vsouchi_fds[MAX_SHIM_FDS];
+extern ShimHandle *g_vsouchi_handles[MAX_SHIM_FDS];
+extern int g_vsouchi_fd_flags[MAX_SHIM_FDS];
+
+ShimHandle *shim_get_handle(int fd);
+void shim_put_handle(ShimHandle *h);
+void shim_clear_handle_memfds(ShimHandle *h);
+
+int shim_ipc_transaction(ShimHandle *h, uint32_t cmd, const void* req_payload, size_t req_sz, void* resp_payload, size_t resp_sz);
 int recv_single_fd(int socket);
 int safe_write(int fd, const void *buf, size_t count);
 int safe_read(int fd, void *buf, size_t count);
-void shim_clear_memfds();
+int handle_safe_write(ShimHandle *h, const void *buf, size_t count);
+int handle_safe_read(ShimHandle *h, void *buf, size_t count);
 void init_pointers();
 int shim_v4l2_has_event(int fd);
 void shim_v4l2_event_cleanup(int fd);

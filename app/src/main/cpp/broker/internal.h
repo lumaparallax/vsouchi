@@ -8,15 +8,18 @@
 #define BROKER_INTERNAL_H
 
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "vsouchi_ipc.h"
 
 #define MAX_CLIENTS 32
 #define MAX_PAYLOAD 8192
+#define MAX_V4L2_NODES 8
 
 typedef struct {
     int active;
     int client_fd;
+    int node_index;
     pthread_mutex_t lock;
     pthread_cond_t cond;
 
@@ -42,8 +45,11 @@ int broker_ensure_bridge(void);
 void* clerk_thread_func(void* arg);
 
 // Generic Subsystem Hooks (Implemented by specific subsystem monitors, e.g., V4L2)
-int subsystem_validate_command(int client_fd, uint32_t cmd);
-void subsystem_handle_disconnect(int client_fd);
-void subsystem_init_watchdog();
+int subsystem_validate_node(int node_index);
+int subsystem_handle_command(ClientContext *ctx, uint32_t cmd, const void *payload, size_t payload_len);
+void subsystem_on_bridge_reply(ClientContext *ctx, uint32_t cmd, const void *req_payload, size_t req_len,
+                               int32_t resp_status, const void *resp_payload, size_t resp_len);
+void subsystem_handle_disconnect(ClientContext *ctx);
+void subsystem_init_watchdog(void);
 
 #endif // BROKER_INTERNAL_H

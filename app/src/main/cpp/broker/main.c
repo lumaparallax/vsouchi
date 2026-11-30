@@ -325,6 +325,7 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
                     ctx = &g_clients[i];
                     ctx->active = 1;
                     ctx->client_fd = new_fd;
+                    ctx->node_index = -1;
                     ctx->response_ready = 0;
                     ctx->fatal_error = 0;
                     ctx->fd_count = 0;

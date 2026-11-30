@@ -36,6 +36,8 @@
 #define CMD_ENUM_INPUT 0x22
 #define CMD_G_INPUT    0x23
 #define CMD_S_INPUT    0x24
+#define CMD_G_PRIORITY 0x25
+#define CMD_S_PRIORITY 0x26
 
 #define CMD_QUERYCTRL  0x30
 #define CMD_G_CTRL     0x31
@@ -46,7 +48,7 @@
 typedef struct {
     uint32_t magic;
     uint32_t version;
-    uint32_t reserved;
+    uint32_t node_index;
 } IpcHandshakePacket;
 
 typedef struct {

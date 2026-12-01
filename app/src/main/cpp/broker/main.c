@@ -15,12 +15,14 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <signal.h>
 #include <errno.h>
 #include <time.h>
 #include "broker/internal.h"
 
-ClientContext g_clients[MAX_CLIENTS];
+ClientContext *g_clients_head = NULL;
+int g_active_clients = 0;
 pthread_mutex_t g_clients_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 int g_bridge_fd = -1;
@@ -105,23 +107,26 @@ void* router_thread_func(void* arg) {
             }
         }
 
-        ClientContext *ctx = NULL;
-        pthread_mutex_lock(&g_clients_mutex);
-        for (int i = 0; i < MAX_CLIENTS; i++) {
-            if (g_clients[i].active && g_clients[i].client_fd == hdr.client_fd) {
-                ctx = &g_clients[i]; break;
-            }
-        }
-        pthread_mutex_unlock(&g_clients_mutex);
-
         char temp_payload[MAX_PAYLOAD];
         if (hdr.payload_size > 0) {
             int remaining = hdr.payload_size;
             int offset = 0;
             while (remaining > 0) {
                 int r = read(bridge_fd, temp_payload + offset, remaining);
-                if (r <= 0) goto bridge_died;
+                if (r <= 0) {
+                    for (int i = 0; i < fd_count; i++) close(fds[i]);
+                    goto bridge_died;
+                }
                 remaining -= r; offset += r;
+            }
+        }
+
+        pthread_mutex_lock(&g_clients_mutex);
+        ClientContext *ctx = NULL;
+        for (ClientContext *cur = g_clients_head; cur != NULL; cur = cur->next) {
+            if (cur->client_fd == (int)hdr.client_fd) {
+                ctx = cur;
+                break;
             }
         }
 
@@ -139,8 +144,9 @@ void* router_thread_func(void* arg) {
             pthread_cond_signal(&ctx->cond);
             pthread_mutex_unlock(&ctx->lock);
         } else {
-            for(int i=0; i<fd_count; i++) close(fds[i]);
+            for (int i = 0; i < fd_count; i++) close(fds[i]);
         }
+        pthread_mutex_unlock(&g_clients_mutex);
     }
 
 bridge_died:
@@ -157,14 +163,12 @@ bridge_died:
     pthread_mutex_unlock(&g_bridge_tx_mutex);
 
     pthread_mutex_lock(&g_clients_mutex);
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (g_clients[i].active) {
-            pthread_mutex_lock(&g_clients[i].lock);
-            g_clients[i].fatal_error = 1;
-            g_clients[i].response_ready = 1;
-            pthread_cond_signal(&g_clients[i].cond);
-            pthread_mutex_unlock(&g_clients[i].lock);
-        }
+    for (ClientContext *cur = g_clients_head; cur != NULL; cur = cur->next) {
+        pthread_mutex_lock(&cur->lock);
+        cur->fatal_error = 1;
+        cur->response_ready = 1;
+        pthread_cond_signal(&cur->cond);
+        pthread_mutex_unlock(&cur->lock);
     }
     pthread_mutex_unlock(&g_clients_mutex);
     return NULL;
@@ -224,6 +228,17 @@ JNIEXPORT jint JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_nativeGet
 
     printf("[Broker] Reconnected to vSouchi Android App (Bridge FD %d)!\n", g_bridge_fd);
     return sv[1];
+}
+
+static int get_max_clients_limit(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        int limit = (int)(rl.rlim_cur / 2);
+        if (limit < 64) return 64;
+        if (limit > 4096) return 4096;
+        return limit;
+    }
+    return 512;
 }
 
 static void write_sysfs_attr(const char *dir, const char *attr, const char *val) {
@@ -314,18 +329,18 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
     fflush(stdout);
 
     subsystem_init_watchdog();
+    int max_clients = get_max_clients_limit();
 
     while (1) {
         int new_fd = accept(server_fd, NULL, NULL);
         if (new_fd >= 0) {
             pthread_mutex_lock(&g_clients_mutex);
             ClientContext *ctx = NULL;
-            for (int i = 0; i < MAX_CLIENTS; i++) {
-                if (!g_clients[i].active) {
-                    ctx = &g_clients[i];
-                    ctx->active = 1;
+            if (g_active_clients < max_clients) {
+                ctx = (ClientContext *)calloc(1, sizeof(ClientContext));
+                if (ctx) {
                     ctx->client_fd = new_fd;
-                    ctx->node_index = -1;
+                    ctx->video_index = -1;
                     ctx->response_ready = 0;
                     ctx->fatal_error = 0;
                     ctx->fd_count = 0;
@@ -333,7 +348,14 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
 
                     pthread_mutex_init(&ctx->lock, NULL);
                     pthread_cond_init(&ctx->cond, NULL);
-                    break;
+
+                    ctx->prev = NULL;
+                    ctx->next = g_clients_head;
+                    if (g_clients_head) {
+                        g_clients_head->prev = ctx;
+                    }
+                    g_clients_head = ctx;
+                    g_active_clients++;
                 }
             }
             pthread_mutex_unlock(&g_clients_mutex);
@@ -342,10 +364,23 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
                 printf("[Broker] Shim connected (FD %d).\n", new_fd);
                 fflush(stdout);
                 pthread_t clerk_tid;
-                pthread_create(&clerk_tid, NULL, clerk_thread_func, ctx);
-                pthread_detach(clerk_tid);
+                if (pthread_create(&clerk_tid, NULL, clerk_thread_func, ctx) == 0) {
+                    pthread_detach(clerk_tid);
+                } else {
+                    pthread_mutex_lock(&g_clients_mutex);
+                    if (ctx->prev) ctx->prev->next = ctx->next;
+                    else g_clients_head = ctx->next;
+                    if (ctx->next) ctx->next->prev = ctx->prev;
+                    g_active_clients--;
+                    pthread_mutex_unlock(&g_clients_mutex);
+
+                    pthread_mutex_destroy(&ctx->lock);
+                    pthread_cond_destroy(&ctx->cond);
+                    free(ctx);
+                    close(new_fd);
+                }
             } else {
-                printf("[Broker] Max clients reached. Rejecting connection.\n");
+                printf("[Broker] Max clients (%d) reached. Rejecting connection.\n", max_clients);
                 fflush(stdout);
                 close(new_fd);
             }

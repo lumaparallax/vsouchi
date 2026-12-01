@@ -5,6 +5,7 @@
 
 // Generic routing loop for shim clients. Forwards commands to Bridge and returns replies.
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/uio.h>
@@ -41,13 +42,13 @@ void* clerk_thread_func(void* arg) {
         goto cleanup;
     }
 
-    if (subsystem_validate_node((int)hs.node_index) < 0) {
-        printf("[Broker] Invalid node index %u from client FD %d.\n", hs.node_index, client_fd);
-        int32_t node_err = -ENODEV;
-        write(client_fd, &node_err, sizeof(int32_t));
+    if (subsystem_validate_video_index((int)hs.video_index) < 0) {
+        printf("[Broker] Invalid video index %u from client FD %d.\n", hs.video_index, client_fd);
+        int32_t dev_err = -ENODEV;
+        write(client_fd, &dev_err, sizeof(int32_t));
         goto cleanup;
     }
-    ctx->node_index = (int)hs.node_index;
+    ctx->video_index = (int)hs.video_index;
 
     int32_t ack = 0;
     if (write(client_fd, &ack, sizeof(int32_t)) <= 0) {
@@ -165,6 +166,13 @@ cleanup:
     printf("[Broker] Shim (FD %d) cleaned up.\n", client_fd);
     subsystem_handle_disconnect(ctx);
 
+    pthread_mutex_lock(&g_clients_mutex);
+    if (ctx->prev) ctx->prev->next = ctx->next;
+    else g_clients_head = ctx->next;
+    if (ctx->next) ctx->next->prev = ctx->prev;
+    g_active_clients--;
+    pthread_mutex_unlock(&g_clients_mutex);
+
     pthread_mutex_lock(&ctx->lock);
     for (int i = ctx->fd_send_index; i < ctx->fd_count; i++) {
         if (ctx->received_fds[i] >= 0) {
@@ -176,9 +184,9 @@ cleanup:
     ctx->fd_send_index = 0;
     pthread_mutex_unlock(&ctx->lock);
 
-    pthread_mutex_lock(&g_clients_mutex);
-    ctx->active = 0;
+    pthread_mutex_destroy(&ctx->lock);
+    pthread_cond_destroy(&ctx->cond);
     close(client_fd);
-    pthread_mutex_unlock(&g_clients_mutex);
+    free(ctx);
     return NULL;
 }

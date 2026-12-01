@@ -48,7 +48,7 @@
 typedef struct {
     uint32_t magic;
     uint32_t version;
-    uint32_t node_index;
+    uint32_t video_index;
 } IpcHandshakePacket;
 
 typedef struct {

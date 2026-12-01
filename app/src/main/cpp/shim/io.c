@@ -322,7 +322,7 @@ static int open_broker_socket(const char* base_dir, const char* rel_node, const 
     IpcHandshakePacket hs = {
         .magic = VSOUCHI_IPC_MAGIC,
         .version = VSOUCHI_PROTOCOL_VER,
-        .node_index = (uint32_t)minor
+        .video_index = (uint32_t)minor
     };
 
     if (safe_write(fd, &hs, sizeof(hs)) != sizeof(hs)) {
@@ -376,6 +376,7 @@ static int connect_to_broker(const char* pathname, int flags) {
     }
     h->broker_fd = broker_fd;
     h->minor = minor;
+    h->is_streaming = 0;
     h->refcount = 1;
     for (int i = 0; i < MAX_SHIM_MEMFDS; i++) {
         h->memfds[i] = -1;

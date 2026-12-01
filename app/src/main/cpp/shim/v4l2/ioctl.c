@@ -556,6 +556,8 @@ static int shim_v4l2_handle_ioctl_with_handle(int fd, ShimHandle *h, int request
                 if (real_close) real_close(ev_fd);
                 else close(ev_fd);
             }
+        } else {
+            h->is_streaming = 0;
         }
         pthread_mutex_unlock(&h->lock);
         return 0;
@@ -631,9 +633,7 @@ static int shim_v4l2_handle_ioctl_with_handle(int fd, ShimHandle *h, int request
             return -1;
         }
 
-        int32_t is_streaming = 0;
-        if (shim_ipc_transaction(h, CMD_POLL, NULL, 0, &is_streaming, sizeof(int32_t)) != 0) return -1;
-        if (!is_streaming) {
+        if (!h->is_streaming) {
             errno = EINVAL;
             return -1;
         }
@@ -680,9 +680,7 @@ static int shim_v4l2_handle_ioctl_with_handle(int fd, ShimHandle *h, int request
         uint64_t ev_drain = 0;
         read(fd, &ev_drain, sizeof(ev_drain));
 
-        is_streaming = 0;
-        if (shim_ipc_transaction(h, CMD_POLL, NULL, 0, &is_streaming, sizeof(int32_t)) != 0) return -1;
-        if (!is_streaming) {
+        if (!h->is_streaming) {
             errno = EINVAL;
             return -1;
         }
@@ -727,6 +725,10 @@ static int shim_v4l2_handle_ioctl_with_handle(int fd, ShimHandle *h, int request
 
         uint32_t cmd = (req_clean == (uint32_t)VIDIOC_STREAMON) ? CMD_STREAMON : CMD_STREAMOFF;
 
+        if (cmd == CMD_STREAMOFF) {
+            h->is_streaming = 0;
+        }
+
         char ack;
         if (shim_ipc_transaction(h, cmd, type, sizeof(int), &ack, 1) != 0) return -1;
 
@@ -736,6 +738,7 @@ static int shim_v4l2_handle_ioctl_with_handle(int fd, ShimHandle *h, int request
                 uint64_t ev_drain = 0;
                 read(fd, &ev_drain, sizeof(ev_drain));
             }
+            h->is_streaming = 1;
         }
         return 0;
     }

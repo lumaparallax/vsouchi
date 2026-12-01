@@ -21,6 +21,7 @@
 typedef struct {
     int broker_fd;
     int minor;
+    volatile int is_streaming;
     int refcount;
     int memfds[MAX_SHIM_MEMFDS];
     pthread_mutex_t lock;

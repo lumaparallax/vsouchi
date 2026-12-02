@@ -10,14 +10,11 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <errno.h>
+
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
-#include <sys/eventfd.h>
 #include <dirent.h>
 #include "shim/internal.h"
 #include "shim/v4l2/v4l2.h"
@@ -145,148 +142,13 @@ static int is_virtual_node_active(const char *pathname) {
     return (real_access ? (real_access(sock_path, F_OK) == 0) : (access(sock_path, F_OK) == 0));
 }
 
-static int open_broker_socket(const char *base_dir, const char *rel_node, const char *real_path, int minor) {
-    if (!base_dir || !rel_node || !real_path) return -1;
-    init_pointers();
-
-    if (real_access ? (real_access(real_path, F_OK) != 0) : (access(real_path, F_OK) != 0)) {
-        return -1;
-    }
-
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-
-    struct sockaddr_un addr = { .sun_family = AF_UNIX };
-    int dir_fd = -1;
-    size_t path_len = strlen(real_path);
-    if (path_len < sizeof(addr.sun_path)) {
-        memcpy(addr.sun_path, real_path, path_len + 1);
-    } else {
-        dir_fd = real_open ? real_open(base_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-                           : open(base_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dir_fd < 0) {
-            if (real_close) real_close(fd);
-            else close(fd);
-            return -1;
-        }
-        int n = snprintf(addr.sun_path, sizeof(addr.sun_path), "/proc/self/fd/%d/%s", dir_fd, rel_node);
-        if (n < 0 || (size_t)n >= sizeof(addr.sun_path)) {
-            if (real_close) real_close(dir_fd);
-            else close(dir_fd);
-            if (real_close) real_close(fd);
-            else close(fd);
-            errno = ENAMETOOLONG;
-            return -1;
-        }
-    }
-
-    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-    if (dir_fd >= 0) {
-        int saved_err = errno;
-        if (real_close) real_close(dir_fd);
-        else close(dir_fd);
-        errno = saved_err;
-    }
-    if (rc != 0) {
-        if (real_close) real_close(fd);
-        else close(fd);
-        return -1;
-    }
-
-    IpcHandshakePacket hs = {
-        .magic = VSOUCHI_IPC_MAGIC,
-        .version = VSOUCHI_PROTOCOL_VER,
-        .video_index = (uint32_t)minor
-    };
-
-    if (safe_write(fd, &hs, sizeof(hs)) != sizeof(hs)) {
-        int saved_err = errno;
-        if (real_close) real_close(fd);
-        else close(fd);
-        errno = saved_err;
-        return -1;
-    }
-
-    int32_t ack = 0;
-    if (safe_read(fd, &ack, sizeof(int32_t)) != sizeof(int32_t) || ack != 0) {
-        if (ack == -EPROTO) {
-            fprintf(stderr, "\n[vSouchi Error] Protocol version mismatch between libvsouchi.so and vSouchi app!\n"
-                            "You are running an incompatible or outdated shim library. Please update libvsouchi.so.\n\n");
-        }
-        if (real_close) real_close(fd);
-        else close(fd);
-        errno = (ack < 0) ? -ack : EPROTO;
-        return -1;
-    }
-
-    return fd;
-}
-
-static int connect_to_broker(const char *pathname, int flags) {
+static int open_v4l2_node(const char *pathname, int flags) {
     const char *rel_node = get_rel_video_node(pathname);
     if (!rel_node) {
         return -1;
     }
-    const char *base_dir = vsouchi_get_vdev_path();
-    char real_path[VSOUCHI_PATH_MAX];
-    int n = snprintf(real_path, sizeof(real_path), "%s/%s", base_dir, rel_node);
-    if (n < 0 || (size_t)n >= sizeof(real_path)) {
-        errno = ENAMETOOLONG;
-        return -1;
-    }
-
     int minor = parse_minor_from_path(pathname);
-    int broker_fd = open_broker_socket(base_dir, rel_node, real_path, minor);
-    if (broker_fd < 0) {
-        return -1;
-    }
-
-    ShimHandle *h = calloc(1, sizeof(ShimHandle));
-    if (!h) {
-        if (real_close) real_close(broker_fd);
-        else close(broker_fd);
-        errno = ENOMEM;
-        return -1;
-    }
-    h->broker_fd = broker_fd;
-    h->minor = minor;
-    h->is_streaming = 0;
-    h->refcount = 1;
-    h->ops = &kV4l2ShimOps;
-    for (int i = 0; i < MAX_SHIM_MEMFDS; i++) {
-        h->memfds[i] = -1;
-    }
-    pthread_mutex_init(&h->lock, NULL);
-
-    int eflags = EFD_CLOEXEC | EFD_SEMAPHORE;
-    if (flags & O_NONBLOCK) {
-        eflags |= EFD_NONBLOCK;
-    }
-
-    int raw_fd = eventfd(0, eflags);
-    if (raw_fd < 0) {
-        int saved_err = errno;
-        shim_put_handle(h);
-        errno = saved_err;
-        return -1;
-    }
-
-    int dummy_fd = fcntl(raw_fd, F_DUPFD, 10);
-    if (real_close) real_close(raw_fd);
-    else close(raw_fd);
-
-    if (dummy_fd < 0 || dummy_fd >= MAX_SHIM_FDS) {
-        if (dummy_fd >= 0) {
-            if (real_close) real_close(dummy_fd);
-            else close(dummy_fd);
-        }
-        shim_put_handle(h);
-        errno = EMFILE;
-        return -1;
-    }
-
-    shim_register_handle(dummy_fd, h, flags);
-    return dummy_fd;
+    return shim_connect_broker_node(rel_node, minor, flags, &kV4l2ShimOps);
 }
 
 /* Virtual stat helpers */
@@ -554,7 +416,7 @@ static int shim_v4l2_open(const char *pathname, int flags, mode_t mode, int *han
     }
 
     if (strncmp(pathname, "/dev/video", 10) == 0 || (strncmp(pathname, "video", 5) == 0 && pathname[5] >= '0' && pathname[5] <= '9')) {
-        int vfd = connect_to_broker(pathname, flags);
+        int vfd = open_v4l2_node(pathname, flags);
         if (vfd >= 0) {
             *handled = 1;
             return vfd;
@@ -590,7 +452,7 @@ static int shim_v4l2_open64(const char *pathname, int flags, mode_t mode, int *h
     }
 
     if (strncmp(pathname, "/dev/video", 10) == 0 || (strncmp(pathname, "video", 5) == 0 && pathname[5] >= '0' && pathname[5] <= '9')) {
-        int vfd = connect_to_broker(pathname, flags);
+        int vfd = open_v4l2_node(pathname, flags);
         if (vfd >= 0) {
             *handled = 1;
             return vfd;
@@ -626,7 +488,7 @@ static int shim_v4l2_openat(int dirfd, const char *pathname, int flags, mode_t m
     }
 
     if (strncmp(pathname, "/dev/video", 10) == 0 || (strncmp(pathname, "video", 5) == 0 && pathname[5] >= '0' && pathname[5] <= '9')) {
-        int vfd = connect_to_broker(pathname, flags);
+        int vfd = open_v4l2_node(pathname, flags);
         if (vfd >= 0) {
             *handled = 1;
             return vfd;
@@ -662,7 +524,7 @@ static int shim_v4l2_openat64(int dirfd, const char *pathname, int flags, mode_t
     }
 
     if (strncmp(pathname, "/dev/video", 10) == 0 || (strncmp(pathname, "video", 5) == 0 && pathname[5] >= '0' && pathname[5] <= '9')) {
-        int vfd = connect_to_broker(pathname, flags);
+        int vfd = open_v4l2_node(pathname, flags);
         if (vfd >= 0) {
             *handled = 1;
             return vfd;
@@ -698,7 +560,7 @@ static long shim_v4l2_syscall_openat(long dirfd, const char *path, long flags, l
     }
 
     if (strncmp(path, "/dev/video", 10) == 0 || (strncmp(path, "video", 5) == 0 && path[5] >= '0' && path[5] <= '9')) {
-        int vfd = connect_to_broker(path, (int)flags);
+        int vfd = open_v4l2_node(path, (int)flags);
         if (vfd >= 0) {
             *handled = 1;
             return vfd;

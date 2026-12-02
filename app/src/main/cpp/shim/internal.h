@@ -63,6 +63,7 @@ void shim_put_handle(ShimHandle *h);
 void shim_register_handle(int fd, ShimHandle *h, int flags);
 void shim_clear_handle_memfds(ShimHandle *h);
 
+int shim_connect_broker_node(const char *rel_node, int minor, int flags, const ShimSubsystemOps *ops);
 int shim_ipc_transaction(ShimHandle *h, uint32_t cmd, const void* req_payload, size_t req_sz, void* resp_payload, size_t resp_sz);
 int recv_single_fd(int socket);
 int safe_write(int fd, const void *buf, size_t count);
@@ -87,4 +88,3 @@ extern int (*real_select)(int nfds, fd_set *readfds, fd_set *writefds, fd_set *e
 extern int (*real_pselect)(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, const struct timespec *timeout, const sigset_t *sigmask);
 
 #endif // SHIM_INTERNAL_H
-

@@ -7,17 +7,13 @@ package io.github.lumaparallax.vsouchi.v4l2;
 
 import android.view.Surface;
 
-public class NativeBridge {
-    static { System.loadLibrary("vsouchi_bridge"); }
-
+public class V4l2Bridge {
     public native void nativeClearCameras();
     public native void nativeAddCamera(int index, String deviceName, String cameraId,
                                       int[] formats, int[] resFormats, int[] resWs, int[] resHs, int[] resFps,
                                       int[] aeFps,
                                       int cfa, boolean hasFocus, float minFocus, boolean hasExposure,
                                       long minExposure, long maxExposure, int orientation, int hflip);
-    public native boolean nativeConnect(int udsFd);
-    public native void nativeStartLoop(int socketFd);
 
     public native Surface nativeCreateImageReader(int width, int height, int format, int maxImages);
     public native void nativeDestroyImageReader();

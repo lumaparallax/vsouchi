@@ -87,7 +87,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     return JNI_VERSION_1_6;
 }
 
-JNIEXPORT jboolean JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_NativeBridge_nativeConnect(JNIEnv *env, jobject thiz, jint uds_fd) {
+JNIEXPORT jboolean JNICALL Java_io_github_lumaparallax_vsouchi_NativeBridge_nativeConnect(JNIEnv *env, jobject thiz, jint uds_fd) {
     (void)env;
     (void)thiz;
     if (uds_fd < 0) return JNI_FALSE;
@@ -95,7 +95,7 @@ JNIEXPORT jboolean JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_NativeBridge
     return JNI_TRUE;
 }
 
-JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_NativeBridge_nativeStartLoop(JNIEnv *env, jobject thiz, jint socket_fd) {
+JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_NativeBridge_nativeStartLoop(JNIEnv *env, jobject thiz, jint socket_fd) {
     if (g_kernel_version == 0) {
         g_kernel_version = get_real_kernel_version();
     }
@@ -114,4 +114,3 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_NativeBridge_nat
         }
     }
 }
-

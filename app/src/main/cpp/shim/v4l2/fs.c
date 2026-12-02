@@ -54,7 +54,7 @@ static int translate_udev_data_path(const char *pathname, char *out_path, size_t
     return (n >= 0 && (size_t)n < max_len) ? 1 : 0;
 }
 
-int shim_v4l2_is_path(const char *path) {
+static int shim_v4l2_is_path(const char *path) {
     if (!path) return 0;
     if (path[0] == '/') {
         if (path[1] == 'd' && path[2] == 'e' && path[3] == 'v' && path[4] == '/' && path[5] == 'v') {
@@ -80,6 +80,8 @@ static inline int is_potential_v4l2_at_path(int dirfd, const char *path) {
     if (path[0] != '/' && dirfd != AT_FDCWD) return 0;
     return shim_v4l2_is_path(path);
 }
+
+static const ShimSubsystemOps kV4l2ShimOps;
 
 static int parse_minor_from_path(const char *path) {
     if (!path) return 0;
@@ -250,6 +252,7 @@ static int connect_to_broker(const char *pathname, int flags) {
     h->minor = minor;
     h->is_streaming = 0;
     h->refcount = 1;
+    h->ops = &kV4l2ShimOps;
     for (int i = 0; i < MAX_SHIM_MEMFDS; i++) {
         h->memfds[i] = -1;
     }
@@ -287,7 +290,7 @@ static int connect_to_broker(const char *pathname, int flags) {
 }
 
 /* Virtual stat helpers */
-int shim_v4l2_fstat(int minor, struct stat *st) {
+static int shim_v4l2_fstat(int minor, struct stat *st) {
     memset(st, 0, sizeof(*st));
     st->st_mode = S_IFCHR | 0666;
     st->st_rdev = makedev(81, minor);
@@ -296,7 +299,7 @@ int shim_v4l2_fstat(int minor, struct stat *st) {
     return 0;
 }
 
-int shim_v4l2_fstat64(int minor, struct stat64 *st) {
+static int shim_v4l2_fstat64(int minor, struct stat64 *st) {
     memset(st, 0, sizeof(*st));
     st->st_mode = S_IFCHR | 0666;
     st->st_rdev = makedev(81, minor);
@@ -367,7 +370,7 @@ static int translate_sysfs_path(const char *pathname, char *out_path, size_t max
     return 0;
 }
 
-DIR *shim_v4l2_opendir(const char *name) {
+static DIR *shim_v4l2_opendir(const char *name) {
     char virtual_dir[VSOUCHI_PATH_MAX];
     if (translate_sysfs_path(name, virtual_dir, sizeof(virtual_dir))) {
         return real_opendir ? real_opendir(virtual_dir) : NULL;
@@ -473,7 +476,7 @@ static int fill_virtual_path_stat64(const char *pathname, struct stat64 *st, int
     return 0;
 }
 
-int shim_v4l2_stat(const char *pathname, struct stat *statbuf, int is_lstat, int *handled) {
+static int shim_v4l2_stat(const char *pathname, struct stat *statbuf, int is_lstat, int *handled) {
     *handled = 0;
     if (!shim_v4l2_is_path(pathname)) return -1;
     if (is_virtual_node_active(pathname)) {
@@ -483,7 +486,7 @@ int shim_v4l2_stat(const char *pathname, struct stat *statbuf, int is_lstat, int
     return -1;
 }
 
-int shim_v4l2_stat64(const char *pathname, struct stat64 *statbuf, int is_lstat, int *handled) {
+static int shim_v4l2_stat64(const char *pathname, struct stat64 *statbuf, int is_lstat, int *handled) {
     *handled = 0;
     if (!shim_v4l2_is_path(pathname)) return -1;
     if (is_virtual_node_active(pathname)) {
@@ -493,7 +496,7 @@ int shim_v4l2_stat64(const char *pathname, struct stat64 *statbuf, int is_lstat,
     return -1;
 }
 
-int shim_v4l2_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags, int *handled) {
+static int shim_v4l2_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags, int *handled) {
     *handled = 0;
     if (!is_potential_v4l2_at_path(dirfd, pathname)) return -1;
     if (is_virtual_node_active(pathname)) {
@@ -503,7 +506,7 @@ int shim_v4l2_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int
     return -1;
 }
 
-int shim_v4l2_fstatat64(int dirfd, const char *pathname, struct stat64 *statbuf, int flags, int *handled) {
+static int shim_v4l2_fstatat64(int dirfd, const char *pathname, struct stat64 *statbuf, int flags, int *handled) {
     *handled = 0;
     if (!is_potential_v4l2_at_path(dirfd, pathname)) return -1;
     if (is_virtual_node_active(pathname)) {
@@ -513,7 +516,7 @@ int shim_v4l2_fstatat64(int dirfd, const char *pathname, struct stat64 *statbuf,
     return -1;
 }
 
-int shim_v4l2_access(const char *pathname, int mode, int *handled) {
+static int shim_v4l2_access(const char *pathname, int mode, int *handled) {
     (void)mode;
     *handled = 0;
     if (!shim_v4l2_is_path(pathname)) return -1;
@@ -524,7 +527,7 @@ int shim_v4l2_access(const char *pathname, int mode, int *handled) {
     return -1;
 }
 
-int shim_v4l2_open(const char *pathname, int flags, mode_t mode, int *handled) {
+static int shim_v4l2_open(const char *pathname, int flags, mode_t mode, int *handled) {
     *handled = 0;
     if (!shim_v4l2_is_path(pathname)) return -1;
 
@@ -560,7 +563,7 @@ int shim_v4l2_open(const char *pathname, int flags, mode_t mode, int *handled) {
     return -1;
 }
 
-int shim_v4l2_open64(const char *pathname, int flags, mode_t mode, int *handled) {
+static int shim_v4l2_open64(const char *pathname, int flags, mode_t mode, int *handled) {
     *handled = 0;
     if (!shim_v4l2_is_path(pathname)) return -1;
 
@@ -596,7 +599,7 @@ int shim_v4l2_open64(const char *pathname, int flags, mode_t mode, int *handled)
     return -1;
 }
 
-int shim_v4l2_openat(int dirfd, const char *pathname, int flags, mode_t mode, int *handled) {
+static int shim_v4l2_openat(int dirfd, const char *pathname, int flags, mode_t mode, int *handled) {
     *handled = 0;
     if (!is_potential_v4l2_at_path(dirfd, pathname)) return -1;
 
@@ -632,7 +635,7 @@ int shim_v4l2_openat(int dirfd, const char *pathname, int flags, mode_t mode, in
     return -1;
 }
 
-int shim_v4l2_openat64(int dirfd, const char *pathname, int flags, mode_t mode, int *handled) {
+static int shim_v4l2_openat64(int dirfd, const char *pathname, int flags, mode_t mode, int *handled) {
     *handled = 0;
     if (!is_potential_v4l2_at_path(dirfd, pathname)) return -1;
 
@@ -668,7 +671,7 @@ int shim_v4l2_openat64(int dirfd, const char *pathname, int flags, mode_t mode, 
     return -1;
 }
 
-long shim_v4l2_syscall_openat(long dirfd, const char *path, long flags, long mode, int *handled) {
+static long shim_v4l2_syscall_openat(long dirfd, const char *path, long flags, long mode, int *handled) {
     *handled = 0;
     if (!is_potential_v4l2_at_path((int)dirfd, path)) return -1;
 
@@ -704,7 +707,7 @@ long shim_v4l2_syscall_openat(long dirfd, const char *path, long flags, long mod
     return -1;
 }
 
-ssize_t shim_v4l2_readlink(const char *pathname, char *buf, size_t bufsiz, int *handled) {
+static ssize_t shim_v4l2_readlink(const char *pathname, char *buf, size_t bufsiz, int *handled) {
     *handled = 0;
     if (!pathname) return -1;
 
@@ -746,4 +749,30 @@ ssize_t shim_v4l2_readlink(const char *pathname, char *buf, size_t bufsiz, int *
     if (len > bufsiz) len = bufsiz;
     memcpy(buf, mock_link, len);
     return (ssize_t)len;
+}
+
+static const ShimSubsystemOps kV4l2ShimOps = {
+    .name = "v4l2",
+    .is_path = shim_v4l2_is_path,
+    .opendir = shim_v4l2_opendir,
+    .stat = shim_v4l2_stat,
+    .stat64 = shim_v4l2_stat64,
+    .fstat = shim_v4l2_fstat,
+    .fstat64 = shim_v4l2_fstat64,
+    .fstatat = shim_v4l2_fstatat,
+    .fstatat64 = shim_v4l2_fstatat64,
+    .access = shim_v4l2_access,
+    .open = shim_v4l2_open,
+    .open64 = shim_v4l2_open64,
+    .openat = shim_v4l2_openat,
+    .openat64 = shim_v4l2_openat64,
+    .syscall_openat = shim_v4l2_syscall_openat,
+    .readlink = shim_v4l2_readlink,
+    .has_event = shim_v4l2_has_event,
+    .event_cleanup = shim_v4l2_event_cleanup,
+    .handle_ioctl = shim_v4l2_handle_ioctl,
+};
+
+__attribute__((constructor)) static void v4l2_shim_register(void) {
+    shim_register_subsystem(&kV4l2ShimOps);
 }

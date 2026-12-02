@@ -10,7 +10,6 @@
 #include <errno.h>
 #include <string.h>
 #include "shim/internal.h"
-#include "shim/v4l2/v4l2.h"
 
 int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
     init_pointers();
@@ -19,7 +18,7 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
     for (nfds_t i = 0; i < nfds; i++) {
         int fd = fds[i].fd;
         if (fd >= 0 && fd < 1024 && g_vsouchi_fds[fd]) {
-            if ((fds[i].events & POLLPRI) && shim_v4l2_has_event(fd)) {
+            if ((fds[i].events & POLLPRI) && shim_fd_has_event(fd)) {
                 fds[i].revents |= POLLPRI;
                 v_pri_ready++;
             }
@@ -31,7 +30,7 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
         for (nfds_t i = 0; i < nfds; i++) {
             int fd = fds[i].fd;
             if (fd >= 0 && fd < 1024 && g_vsouchi_fds[fd]) {
-                if ((fds[i].events & POLLPRI) && shim_v4l2_has_event(fd)) {
+                if ((fds[i].events & POLLPRI) && shim_fd_has_event(fd)) {
                     fds[i].revents |= POLLPRI;
                 }
             }
@@ -49,7 +48,7 @@ int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struc
     if (exceptfds) {
         for (int fd = 0; fd < nfds && fd < 1024; fd++) {
             if (FD_ISSET(fd, exceptfds) && g_vsouchi_fds[fd]) {
-                if (shim_v4l2_has_event(fd)) {
+                if (shim_fd_has_event(fd)) {
                     vsouchi_except_ready++;
                 }
             }
@@ -64,7 +63,7 @@ int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struc
         if (exceptfds) {
             for (int fd = 0; fd < nfds && fd < 1024; fd++) {
                 if (g_vsouchi_fds[fd]) {
-                    if (!shim_v4l2_has_event(fd)) {
+                    if (!shim_fd_has_event(fd)) {
                         FD_CLR(fd, exceptfds);
                     }
                 }

@@ -42,7 +42,7 @@ void* clerk_thread_func(void* arg) {
         goto cleanup;
     }
 
-    if (subsystem_validate_video_index((int)hs.video_index) < 0) {
+    if (broker_subsystems_validate_index((int)hs.video_index) < 0) {
         printf("[Broker] Invalid video index %u from client FD %d.\n", hs.video_index, client_fd);
         int32_t dev_err = -ENODEV;
         write(client_fd, &dev_err, sizeof(int32_t));
@@ -96,7 +96,7 @@ void* clerk_thread_func(void* arg) {
             const void *payload = buf + sizeof(uint32_t);
             size_t payload_len = (size_t)n - sizeof(uint32_t);
 
-            int sub_rc = subsystem_handle_command(ctx, cmd, payload, payload_len);
+            int sub_rc = broker_subsystems_handle_command(ctx, cmd, payload, payload_len);
             if (sub_rc != 0) {
                 continue;
             }
@@ -149,8 +149,8 @@ void* clerk_thread_func(void* arg) {
                 break;
             }
 
-            subsystem_on_bridge_reply(ctx, cmd, payload, payload_len,
-                                      ctx->resp_status, ctx->resp_payload, ctx->resp_size);
+            broker_subsystems_on_bridge_reply(ctx, cmd, payload, payload_len,
+                                              ctx->resp_status, ctx->resp_payload, ctx->resp_size);
 
             struct iovec riov[2];
             riov[0].iov_base = &ctx->resp_status; riov[0].iov_len = sizeof(int32_t);
@@ -164,7 +164,7 @@ void* clerk_thread_func(void* arg) {
     }
 cleanup:
     printf("[Broker] Shim (FD %d) cleaned up.\n", client_fd);
-    subsystem_handle_disconnect(ctx);
+    broker_subsystems_handle_disconnect(ctx);
 
     pthread_mutex_lock(&g_clients_mutex);
     if (ctx->prev) ctx->prev->next = ctx->next;

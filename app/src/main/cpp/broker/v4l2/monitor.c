@@ -99,7 +99,7 @@ static void write_sysfs_attr(const char *dir, const char *attr, const char *val)
     }
 }
 
-void subsystem_init_nodes(const char *base_dir) {
+static void v4l2_init_nodes(const char *base_dir) {
     if (!base_dir) return;
 
     char path[VSOUCHI_PATH_MAX];
@@ -128,21 +128,21 @@ void subsystem_init_nodes(const char *base_dir) {
     write_sysfs_attr(path, "uevent", "MAJOR=81\nMINOR=0\nDEVNAME=video0\n");
 }
 
-int subsystem_get_socket_path(const char *base_dir, char *out_path, size_t max_len) {
+static int v4l2_get_socket_path(const char *base_dir, char *out_path, size_t max_len) {
     if (!base_dir || !out_path || max_len == 0) return -1;
     int n = snprintf(out_path, max_len, "%s/video0", base_dir);
     return (n >= 0 && (size_t)n < max_len) ? 0 : -1;
 }
 
-void subsystem_cleanup_nodes(const char *base_dir) {
+static void v4l2_cleanup_nodes(const char *base_dir) {
     if (!base_dir) return;
     char path[VSOUCHI_PATH_MAX];
-    if (subsystem_get_socket_path(base_dir, path, sizeof(path)) == 0) {
+    if (v4l2_get_socket_path(base_dir, path, sizeof(path)) == 0) {
         unlink(path);
     }
 }
 
-void subsystem_init_watchdog(void) {
+static void v4l2_init_watchdog(void) {
     for (int i = 0; i < MAX_V4L2_DEVICES; i++) {
         g_video_devices[i].video_index = i;
         g_video_devices[i].stream_owner_fd = -1;
@@ -160,7 +160,7 @@ void subsystem_init_watchdog(void) {
     }
 }
 
-int subsystem_validate_video_index(int video_index) {
+static int v4l2_validate_video_index(int video_index) {
     return (video_index >= 0 && video_index < MAX_V4L2_DEVICES) ? 0 : -1;
 }
 
@@ -176,8 +176,8 @@ static int is_stream_exclusive_command(uint32_t cmd) {
             cmd == CMD_DQBUF || cmd == CMD_S_INPUT);
 }
 
-int subsystem_handle_command(ClientContext *ctx, uint32_t cmd, const void *payload, size_t payload_len) {
-    if (!ctx || subsystem_validate_video_index(ctx->video_index) < 0) {
+static int v4l2_handle_command(ClientContext *ctx, uint32_t cmd, const void *payload, size_t payload_len) {
+    if (!ctx || v4l2_validate_video_index(ctx->video_index) < 0) {
         if (ctx) send_local_reply(ctx->client_fd, -ENODEV, NULL, 0);
         return -ENODEV;
     }
@@ -267,12 +267,12 @@ int subsystem_handle_command(ClientContext *ctx, uint32_t cmd, const void *paylo
     return 0;
 }
 
-void subsystem_on_bridge_reply(ClientContext *ctx, uint32_t cmd, const void *req_payload, size_t req_len,
-                               int32_t resp_status, const void *resp_payload, size_t resp_len) {
+static void v4l2_on_bridge_reply(ClientContext *ctx, uint32_t cmd, const void *req_payload, size_t req_len,
+                                 int32_t resp_status, const void *resp_payload, size_t resp_len) {
     (void)req_payload;
     (void)req_len;
 
-    if (!ctx || resp_status != 0 || subsystem_validate_video_index(ctx->video_index) < 0) return;
+    if (!ctx || resp_status != 0 || v4l2_validate_video_index(ctx->video_index) < 0) return;
 
     V4L2VideoDevice *dev = &g_video_devices[ctx->video_index];
     pthread_mutex_lock(&dev->lock);
@@ -309,8 +309,8 @@ void subsystem_on_bridge_reply(ClientContext *ctx, uint32_t cmd, const void *req
     pthread_mutex_unlock(&dev->lock);
 }
 
-void subsystem_handle_disconnect(ClientContext *ctx) {
-    if (!ctx || subsystem_validate_video_index(ctx->video_index) < 0) return;
+static void v4l2_handle_disconnect(ClientContext *ctx) {
+    if (!ctx || v4l2_validate_video_index(ctx->video_index) < 0) return;
 
     V4L2VideoDevice *dev = &g_video_devices[ctx->video_index];
     int was_streaming = 0;
@@ -349,4 +349,20 @@ void subsystem_handle_disconnect(ClientContext *ctx) {
         }
         pthread_mutex_unlock(&g_bridge_tx_mutex);
     }
+}
+
+static const BrokerSubsystemOps kV4l2BrokerOps = {
+    .name = "v4l2",
+    .init_nodes = v4l2_init_nodes,
+    .cleanup_nodes = v4l2_cleanup_nodes,
+    .get_socket_path = v4l2_get_socket_path,
+    .init_watchdog = v4l2_init_watchdog,
+    .validate_device_index = v4l2_validate_video_index,
+    .handle_command = v4l2_handle_command,
+    .on_bridge_reply = v4l2_on_bridge_reply,
+    .handle_disconnect = v4l2_handle_disconnect,
+};
+
+__attribute__((constructor)) static void v4l2_broker_register(void) {
+    broker_register_subsystem(&kV4l2BrokerOps);
 }

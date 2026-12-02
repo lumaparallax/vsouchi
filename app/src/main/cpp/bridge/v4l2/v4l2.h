@@ -7,7 +7,12 @@
 #ifndef BRIDGE_V4L2_H
 #define BRIDGE_V4L2_H
 
+#include <jni.h>
 #include <stdint.h>
+
+void v4l2_jni_init(JNIEnv *env, jobject thiz);
+int v4l2_jni_dispatch(JNIEnv *env, jobject thiz, int socket_fd, uint32_t client_fd, uint32_t cmd, uint32_t kernel_version);
+void v4l2_jni_cleanup(JNIEnv *env, jobject thiz);
 
 void v4l2_clear_cameras(void);
 void v4l2_add_camera(int index, const char* name, const char* id,

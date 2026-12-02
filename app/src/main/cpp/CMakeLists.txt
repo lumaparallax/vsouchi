@@ -25,6 +25,7 @@ if(BUILD_SHIM STREQUAL "none")
 
     add_library(vsouchi_bridge SHARED
         bridge/ipc.c
+        bridge/jni.c
         bridge/v4l2/jni.c
         bridge/v4l2/state.c
         bridge/v4l2/cmd.c
@@ -44,6 +45,7 @@ else()
         shim/ipc.c
         shim/io.c
         shim/poll.c
+        shim/v4l2/fs.c
         shim/v4l2/ioctl.c
         shim/fortify.c
     )

@@ -33,6 +33,7 @@ extern int g_vsouchi_fd_flags[MAX_SHIM_FDS];
 
 ShimHandle *shim_get_handle(int fd);
 void shim_put_handle(ShimHandle *h);
+void shim_register_handle(int fd, ShimHandle *h, int flags);
 void shim_clear_handle_memfds(ShimHandle *h);
 
 int shim_ipc_transaction(ShimHandle *h, uint32_t cmd, const void* req_payload, size_t req_sz, void* resp_payload, size_t resp_sz);
@@ -42,13 +43,16 @@ int safe_read(int fd, void *buf, size_t count);
 int handle_safe_write(ShimHandle *h, const void *buf, size_t count);
 int handle_safe_read(ShimHandle *h, void *buf, size_t count);
 void init_pointers();
-int shim_v4l2_has_event(int fd);
-void shim_v4l2_event_cleanup(int fd);
 
 extern int (*real_open)(const char *pathname, int flags, ...);
 extern int (*real_open64)(const char *pathname, int flags, ...);
 extern int (*real_openat)(int dirfd, const char *pathname, int flags, ...);
 extern int (*real_openat64)(int dirfd, const char *pathname, int flags, ...);
+extern int (*real_stat)(const char *pathname, struct stat *statbuf);
+extern int (*real_stat64)(const char *pathname, struct stat64 *statbuf);
+extern int (*real_access)(const char *pathname, int mode);
+extern DIR *(*real_opendir)(const char *name);
+extern long (*real_syscall)(long number, ...);
 extern int (*real_close)(int fd);
 extern int (*real_dup2)(int oldfd, int newfd);
 extern int (*real_poll)(struct pollfd *fds, nfds_t nfds, int timeout);

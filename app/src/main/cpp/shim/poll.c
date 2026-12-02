@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <string.h>
 #include "shim/internal.h"
+#include "shim/v4l2/v4l2.h"
 
 int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
     init_pointers();

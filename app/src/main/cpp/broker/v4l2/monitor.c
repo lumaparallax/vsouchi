@@ -7,12 +7,16 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <time.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <linux/videodev2.h>
 #include "broker/internal.h"
 #include "vsouchi_ipc.h"
+
+#define MAX_V4L2_DEVICES 8
 
 typedef struct {
     int video_index;
@@ -81,6 +85,61 @@ static void* disconnect_watchdog_func(void* arg) {
     }
     pthread_mutex_unlock(&dev->lock);
     return NULL;
+}
+
+static void write_sysfs_attr(const char *dir, const char *attr, const char *val) {
+    char attr_path[VSOUCHI_PATH_MAX];
+    int n = snprintf(attr_path, sizeof(attr_path), "%s/%s", dir, attr);
+    if (n < 0 || (size_t)n >= sizeof(attr_path)) return;
+
+    int fd = open(attr_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        write(fd, val, strlen(val));
+        close(fd);
+    }
+}
+
+void subsystem_init_nodes(const char *base_dir) {
+    if (!base_dir) return;
+
+    char path[VSOUCHI_PATH_MAX];
+    snprintf(path, sizeof(path), "%s/sys", base_dir); mkdir(path, 0777);
+    snprintf(path, sizeof(path), "%s/sys/class", base_dir); mkdir(path, 0777);
+    snprintf(path, sizeof(path), "%s/sys/class/video4linux", base_dir); mkdir(path, 0777);
+
+    snprintf(path, sizeof(path), "%s/run", base_dir); mkdir(path, 0777);
+    snprintf(path, sizeof(path), "%s/run/udev", base_dir); mkdir(path, 0777);
+    snprintf(path, sizeof(path), "%s/run/udev/data", base_dir); mkdir(path, 0777);
+
+    write_sysfs_attr(path, "c81:0",
+                     "I:1000000\n"
+                     "E:ID_V4L_VERSION=2\n"
+                     "E:ID_V4L_PRODUCT=vSouchi Virtual Camera\n"
+                     "E:ID_V4L_CAPABILITIES=:capture:\n"
+                     "G:uaccess\n");
+
+    snprintf(path, sizeof(path), "%s/sys/class/video4linux/video0", base_dir);
+    unlink(path);
+    mkdir(path, 0777);
+
+    write_sysfs_attr(path, "name", "vSouchi Virtual Camera\n");
+    write_sysfs_attr(path, "index", "0\n");
+    write_sysfs_attr(path, "dev", "81:0\n");
+    write_sysfs_attr(path, "uevent", "MAJOR=81\nMINOR=0\nDEVNAME=video0\n");
+}
+
+int subsystem_get_socket_path(const char *base_dir, char *out_path, size_t max_len) {
+    if (!base_dir || !out_path || max_len == 0) return -1;
+    int n = snprintf(out_path, max_len, "%s/video0", base_dir);
+    return (n >= 0 && (size_t)n < max_len) ? 0 : -1;
+}
+
+void subsystem_cleanup_nodes(const char *base_dir) {
+    if (!base_dir) return;
+    char path[VSOUCHI_PATH_MAX];
+    if (subsystem_get_socket_path(base_dir, path, sizeof(path)) == 0) {
+        unlink(path);
+    }
 }
 
 void subsystem_init_watchdog(void) {

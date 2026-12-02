@@ -20,7 +20,6 @@
 #include <dirent.h>
 #include "shim/internal.h"
 #include "shim/log.h"
-#include "shim/v4l2/v4l2.h"
 
 #ifdef __ANDROID__
 typedef int ioctl_req_t;
@@ -34,6 +33,9 @@ int g_vsouchi_fds[MAX_SHIM_FDS] = {0};
 ShimHandle *g_vsouchi_handles[MAX_SHIM_FDS] = {NULL};
 int g_vsouchi_fd_flags[MAX_SHIM_FDS] = {0};
 static pthread_mutex_t g_handles_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static const ShimSubsystemOps *g_subsystems[MAX_SHIM_SUBSYSTEMS];
+static int g_subsystem_count = 0;
 
 int (*real_open)(const char *pathname, int flags, ...) = NULL;
 int (*real_open64)(const char *pathname, int flags, ...) = NULL;
@@ -64,6 +66,34 @@ ssize_t (*real_readlinkat)(int dirfd, const char *pathname, char *buf, size_t bu
 int (*real_dup)(int oldfd) = NULL;
 int (*real_dup2)(int oldfd, int newfd) = NULL;
 int (*real_dup3)(int oldfd, int newfd, int flags) = NULL;
+
+int shim_register_subsystem(const ShimSubsystemOps *ops) {
+    if (!ops || g_subsystem_count >= MAX_SHIM_SUBSYSTEMS) {
+        return -1;
+    }
+    g_subsystems[g_subsystem_count++] = ops;
+    return 0;
+}
+
+int shim_fd_has_event(int fd) {
+    ShimHandle *h = shim_get_handle(fd);
+    if (!h) return 0;
+    int has = 0;
+    if (h->ops && h->ops->has_event) {
+        has = h->ops->has_event(fd);
+    }
+    shim_put_handle(h);
+    return has;
+}
+
+static int shim_any_subsystem_is_path(const char *pathname) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->is_path && g_subsystems[i]->is_path(pathname)) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 void shim_clear_handle_memfds(ShimHandle *h) {
     if (!h) return;
@@ -156,41 +186,61 @@ __attribute__((constructor)) void init_pointers(void) {
 /* Directory interceptors */
 DIR *opendir(const char *name) {
     init_pointers();
-    DIR *vdir = shim_v4l2_opendir(name);
-    if (vdir) return vdir;
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->opendir) {
+            DIR *vdir = g_subsystems[i]->opendir(name);
+            if (vdir) return vdir;
+        }
+    }
     return real_opendir ? real_opendir(name) : NULL;
 }
 
 /* Stat interceptors */
 int stat(const char *pathname, struct stat *statbuf) {
     init_pointers();
-    int handled = 0;
-    int res = shim_v4l2_stat(pathname, statbuf, 0, &handled);
-    if (handled) return res;
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->stat) {
+            int handled = 0;
+            int res = g_subsystems[i]->stat(pathname, statbuf, 0, &handled);
+            if (handled) return res;
+        }
+    }
     return real_stat ? real_stat(pathname, statbuf) : -1;
 }
 
 int stat64(const char *pathname, struct stat64 *statbuf) {
     init_pointers();
-    int handled = 0;
-    int res = shim_v4l2_stat64(pathname, statbuf, 0, &handled);
-    if (handled) return res;
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->stat64) {
+            int handled = 0;
+            int res = g_subsystems[i]->stat64(pathname, statbuf, 0, &handled);
+            if (handled) return res;
+        }
+    }
     return real_stat64 ? real_stat64(pathname, statbuf) : -1;
 }
 
 int lstat(const char *pathname, struct stat *statbuf) {
     init_pointers();
-    int handled = 0;
-    int res = shim_v4l2_stat(pathname, statbuf, 1, &handled);
-    if (handled) return res;
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->stat) {
+            int handled = 0;
+            int res = g_subsystems[i]->stat(pathname, statbuf, 1, &handled);
+            if (handled) return res;
+        }
+    }
     return real_lstat ? real_lstat(pathname, statbuf) : -1;
 }
 
 int lstat64(const char *pathname, struct stat64 *statbuf) {
     init_pointers();
-    int handled = 0;
-    int res = shim_v4l2_stat64(pathname, statbuf, 1, &handled);
-    if (handled) return res;
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->stat64) {
+            int handled = 0;
+            int res = g_subsystems[i]->stat64(pathname, statbuf, 1, &handled);
+            if (handled) return res;
+        }
+    }
     return real_lstat64 ? real_lstat64(pathname, statbuf) : -1;
 }
 
@@ -199,8 +249,11 @@ int fstat(int fd, struct stat *statbuf) {
     ShimHandle *h = shim_get_handle(fd);
     if (h) {
         int minor = h->minor;
+        const ShimSubsystemOps *ops = h->ops;
         shim_put_handle(h);
-        return shim_v4l2_fstat(minor, statbuf);
+        if (ops && ops->fstat) {
+            return ops->fstat(minor, statbuf);
+        }
     }
     return real_fstat ? real_fstat(fd, statbuf) : -1;
 }
@@ -210,33 +263,48 @@ int fstat64(int fd, struct stat64 *statbuf) {
     ShimHandle *h = shim_get_handle(fd);
     if (h) {
         int minor = h->minor;
+        const ShimSubsystemOps *ops = h->ops;
         shim_put_handle(h);
-        return shim_v4l2_fstat64(minor, statbuf);
+        if (ops && ops->fstat64) {
+            return ops->fstat64(minor, statbuf);
+        }
     }
     return real_fstat64 ? real_fstat64(fd, statbuf) : -1;
 }
 
 int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
     init_pointers();
-    int handled = 0;
-    int res = shim_v4l2_fstatat(dirfd, pathname, statbuf, flags, &handled);
-    if (handled) return res;
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->fstatat) {
+            int handled = 0;
+            int res = g_subsystems[i]->fstatat(dirfd, pathname, statbuf, flags, &handled);
+            if (handled) return res;
+        }
+    }
     return real_fstatat ? real_fstatat(dirfd, pathname, statbuf, flags) : -1;
 }
 
 int fstatat64(int dirfd, const char *pathname, struct stat64 *statbuf, int flags) {
     init_pointers();
-    int handled = 0;
-    int res = shim_v4l2_fstatat64(dirfd, pathname, statbuf, flags, &handled);
-    if (handled) return res;
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->fstatat64) {
+            int handled = 0;
+            int res = g_subsystems[i]->fstatat64(dirfd, pathname, statbuf, flags, &handled);
+            if (handled) return res;
+        }
+    }
     return real_fstatat64 ? real_fstatat64(dirfd, pathname, statbuf, flags) : -1;
 }
 
 int access(const char *pathname, int mode) {
     init_pointers();
-    int handled = 0;
-    int res = shim_v4l2_access(pathname, mode, &handled);
-    if (handled) return res;
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->access) {
+            int handled = 0;
+            int res = g_subsystems[i]->access(pathname, mode, &handled);
+            if (handled) return res;
+        }
+    }
     return real_access ? real_access(pathname, mode) : -1;
 }
 
@@ -245,9 +313,13 @@ int open(const char *pathname, int flags, ...) {
     init_pointers();
     mode_t mode = 0;
     if (flags & O_CREAT) { va_list args; va_start(args, flags); mode = va_arg(args, int); va_end(args); }
-    int handled = 0;
-    int vfd = shim_v4l2_open(pathname, flags, mode, &handled);
-    if (handled) return vfd;
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->open) {
+            int handled = 0;
+            int vfd = g_subsystems[i]->open(pathname, flags, mode, &handled);
+            if (handled) return vfd;
+        }
+    }
     return real_open ? real_open(pathname, flags, mode) : -1;
 }
 
@@ -255,9 +327,13 @@ int open64(const char *pathname, int flags, ...) {
     init_pointers();
     mode_t mode = 0;
     if (flags & O_CREAT) { va_list args; va_start(args, flags); mode = va_arg(args, int); va_end(args); }
-    int handled = 0;
-    int vfd = shim_v4l2_open64(pathname, flags, mode, &handled);
-    if (handled) return vfd;
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->open64) {
+            int handled = 0;
+            int vfd = g_subsystems[i]->open64(pathname, flags, mode, &handled);
+            if (handled) return vfd;
+        }
+    }
     return real_open64 ? real_open64(pathname, flags, mode) : -1;
 }
 
@@ -265,9 +341,13 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
     init_pointers();
     mode_t mode = 0;
     if (flags & O_CREAT) { va_list args; va_start(args, flags); mode = va_arg(args, int); va_end(args); }
-    int handled = 0;
-    int vfd = shim_v4l2_openat(dirfd, pathname, flags, mode, &handled);
-    if (handled) return vfd;
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->openat) {
+            int handled = 0;
+            int vfd = g_subsystems[i]->openat(dirfd, pathname, flags, mode, &handled);
+            if (handled) return vfd;
+        }
+    }
     return real_openat ? real_openat(dirfd, pathname, flags, mode) : -1;
 }
 
@@ -275,33 +355,45 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
     init_pointers();
     mode_t mode = 0;
     if (flags & O_CREAT) { va_list args; va_start(args, flags); mode = va_arg(args, int); va_end(args); }
-    int handled = 0;
-    int vfd = shim_v4l2_openat64(dirfd, pathname, flags, mode, &handled);
-    if (handled) return vfd;
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->openat64) {
+            int handled = 0;
+            int vfd = g_subsystems[i]->openat64(dirfd, pathname, flags, mode, &handled);
+            if (handled) return vfd;
+        }
+    }
     return real_openat64 ? real_openat64(dirfd, pathname, flags, mode) : -1;
 }
 
 /* Sysfs topology and standard I/O interceptors */
 ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
     init_pointers();
-    int handled = 0;
-    ssize_t res = shim_v4l2_readlink(pathname, buf, bufsiz, &handled);
-    if (handled) return res;
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->readlink) {
+            int handled = 0;
+            ssize_t res = g_subsystems[i]->readlink(pathname, buf, bufsiz, &handled);
+            if (handled) return res;
+        }
+    }
     return real_readlink ? real_readlink(pathname, buf, bufsiz) : -1;
 }
 
 ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
     (void)dirfd;
     init_pointers();
-    int handled = 0;
-    ssize_t res = shim_v4l2_readlink(pathname, buf, bufsiz, &handled);
-    if (handled) return res;
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->readlink) {
+            int handled = 0;
+            ssize_t res = g_subsystems[i]->readlink(pathname, buf, bufsiz, &handled);
+            if (handled) return res;
+        }
+    }
     return real_readlinkat ? real_readlinkat(dirfd, pathname, buf, bufsiz) : -1;
 }
 
 FILE *fopen(const char *pathname, const char *mode) {
     init_pointers();
-    if (!shim_v4l2_is_path(pathname)) return real_fopen ? real_fopen(pathname, mode) : NULL;
+    if (!shim_any_subsystem_is_path(pathname)) return real_fopen ? real_fopen(pathname, mode) : NULL;
     int fd = open(pathname, 0);
     if (fd >= 0) return fdopen(fd, mode);
     return real_fopen ? real_fopen(pathname, mode) : NULL;
@@ -309,7 +401,7 @@ FILE *fopen(const char *pathname, const char *mode) {
 
 FILE *fopen64(const char *pathname, const char *mode) {
     init_pointers();
-    if (!shim_v4l2_is_path(pathname)) return real_fopen64 ? real_fopen64(pathname, mode) : NULL;
+    if (!shim_any_subsystem_is_path(pathname)) return real_fopen64 ? real_fopen64(pathname, mode) : NULL;
     int fd = open64(pathname, 0);
     if (fd >= 0) return fdopen(fd, mode);
     return real_fopen64 ? real_fopen64(pathname, mode) : NULL;
@@ -321,8 +413,6 @@ int close(int fd) {
 
     ShimHandle *h = NULL;
     if (fd >= 0 && fd < MAX_SHIM_FDS) {
-        shim_v4l2_event_cleanup(fd);
-
         pthread_mutex_lock(&g_handles_mutex);
         h = g_vsouchi_handles[fd];
         if (h) {
@@ -331,6 +421,10 @@ int close(int fd) {
             g_vsouchi_fd_flags[fd] = 0;
         }
         pthread_mutex_unlock(&g_handles_mutex);
+
+        if (h && h->ops && h->ops->event_cleanup) {
+            h->ops->event_cleanup(fd);
+        }
     }
 
     int ret = real_close ? real_close(fd) : -1;
@@ -428,8 +522,15 @@ int ioctl(int fd, ioctl_req_t request, ...) {
     void *arg = va_arg(args, void *);
     va_end(args);
 
-    if (fd >= 0 && fd < 1024 && g_vsouchi_fds[fd]) {
-        return shim_v4l2_handle_ioctl(fd, (int)request, arg);
+    ShimHandle *h = shim_get_handle(fd);
+    if (h) {
+        const ShimSubsystemOps *ops = h->ops;
+        shim_put_handle(h);
+        if (ops && ops->handle_ioctl) {
+            return ops->handle_ioctl(fd, (int)request, arg);
+        }
+        errno = ENOTTY;
+        return -1;
     }
 
     return real_ioctl ? real_ioctl(fd, request, arg) : -1;
@@ -461,15 +562,23 @@ long syscall(long number, ...) {
         }
     }
     else if (number == SYS_openat) {
-        int handled = 0;
-        long vfd = shim_v4l2_syscall_openat(a1, (const char *)a2, a3, a4, &handled);
-        if (handled) return vfd;
+        for (int i = 0; i < g_subsystem_count; i++) {
+            if (g_subsystems[i]->syscall_openat) {
+                int handled = 0;
+                long vfd = g_subsystems[i]->syscall_openat(a1, (const char *)a2, a3, a4, &handled);
+                if (handled) return vfd;
+            }
+        }
     }
 #ifdef SYS_readlinkat
     else if (number == SYS_readlinkat) {
-        int handled = 0;
-        ssize_t res = shim_v4l2_readlink((const char *)a2, (char *)a3, (size_t)a4, &handled);
-        if (handled) return (long)res;
+        for (int i = 0; i < g_subsystem_count; i++) {
+            if (g_subsystems[i]->readlink) {
+                int handled = 0;
+                ssize_t res = g_subsystems[i]->readlink((const char *)a2, (char *)a3, (size_t)a4, &handled);
+                if (handled) return (long)res;
+            }
+        }
     }
 #endif
 #ifdef SYS_dup
@@ -490,4 +599,3 @@ long syscall(long number, ...) {
 
     return real_syscall ? real_syscall(number, a1, a2, a3, a4, a5, a6) : -1;
 }
-

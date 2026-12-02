@@ -11,7 +11,7 @@
 #include <unistd.h>
 #include <sys/utsname.h>
 #include "vsouchi_ipc.h"
-#include "bridge/v4l2/v4l2.h"
+#include "bridge/internal.h"
 
 #ifndef KERNEL_VERSION
 #define KERNEL_VERSION(a,b,c) (((a) << 16) + ((b) << 8) + (c))
@@ -19,6 +19,45 @@
 
 static int g_socket_fd = -1;
 static uint32_t g_kernel_version = 0;
+
+static const BridgeSubsystemOps *g_subsystems[MAX_BRIDGE_SUBSYSTEMS];
+static int g_subsystem_count = 0;
+
+int bridge_register_subsystem(const BridgeSubsystemOps *ops) {
+    if (!ops || g_subsystem_count >= MAX_BRIDGE_SUBSYSTEMS) {
+        return -1;
+    }
+    g_subsystems[g_subsystem_count++] = ops;
+    return 0;
+}
+
+void bridge_subsystems_init(JNIEnv *env, jobject thiz) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->init) {
+            g_subsystems[i]->init(env, thiz);
+        }
+    }
+}
+
+int bridge_subsystems_dispatch(JNIEnv *env, jobject thiz, int socket_fd, uint32_t client_fd, uint32_t cmd, uint32_t kernel_version) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->dispatch) {
+            int rc = g_subsystems[i]->dispatch(env, thiz, socket_fd, client_fd, cmd, kernel_version);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+    }
+    return 0;
+}
+
+void bridge_subsystems_cleanup(JNIEnv *env, jobject thiz) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->cleanup) {
+            g_subsystems[i]->cleanup(env, thiz);
+        }
+    }
+}
 
 static uint32_t get_real_kernel_version(void) {
     struct utsname un;
@@ -61,17 +100,18 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_NativeBridge_nat
         g_kernel_version = get_real_kernel_version();
     }
 
-    v4l2_jni_init(env, thiz);
+    bridge_subsystems_init(env, thiz);
 
     while (1) {
         IpcOutboundHeader req;
         if (read_exact_ipc(socket_fd, &req, sizeof(IpcOutboundHeader)) != 0) {
-            v4l2_jni_cleanup(env, thiz);
+            bridge_subsystems_cleanup(env, thiz);
             break;
         }
 
-        if (v4l2_jni_dispatch(env, thiz, socket_fd, req.client_fd, req.cmd, g_kernel_version) < 0) {
+        if (bridge_subsystems_dispatch(env, thiz, socket_fd, req.client_fd, req.cmd, g_kernel_version) < 0) {
             break;
         }
     }
 }
+

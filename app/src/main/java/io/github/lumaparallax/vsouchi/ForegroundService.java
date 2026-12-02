@@ -16,7 +16,7 @@ import android.os.IBinder;
 import androidx.core.content.ContextCompat;
 import io.github.lumaparallax.vsouchi.v4l2.CameraEngine;
 import io.github.lumaparallax.vsouchi.v4l2.CameraHardwareManager;
-import io.github.lumaparallax.vsouchi.v4l2.NativeBridge;
+import io.github.lumaparallax.vsouchi.v4l2.V4l2Bridge;
 
 public class ForegroundService extends Service {
     private static final String TAG = "vSouchi:Service";
@@ -24,6 +24,7 @@ public class ForegroundService extends Service {
     private static final int NOTIFICATION_ID = 4040;
 
     private NativeBridge nativeBridge;
+    private V4l2Bridge v4l2Bridge;
     private CameraEngine cameraEngine;
     private CameraHardwareManager hardwareManager;
 
@@ -64,10 +65,13 @@ public class ForegroundService extends Service {
         }
 
         nativeBridge = new NativeBridge();
-        cameraEngine = new CameraEngine(this, nativeBridge);
-        nativeBridge.setCameraEngine(cameraEngine);
+        v4l2Bridge = new V4l2Bridge();
+        nativeBridge.registerBridge("v4l2", v4l2Bridge);
 
-        hardwareManager = new CameraHardwareManager(this, nativeBridge, cameraEngine);
+        cameraEngine = new CameraEngine(this, v4l2Bridge);
+        v4l2Bridge.setCameraEngine(cameraEngine);
+
+        hardwareManager = new CameraHardwareManager(this, v4l2Bridge, cameraEngine);
         hardwareManager.probeAndPushCapabilities();
 
         Logger.i(TAG, "Bridge Service created.");

@@ -17,16 +17,16 @@ import io.github.lumaparallax.vsouchi.Logger;
 public class CameraHardwareManager {
     private static final String TAG = "vSouchi:V4L2";
     private final Context context;
-    private final NativeBridge bridge;
+    private final V4l2Bridge bridge;
     private final CameraEngine cameraEngine;
 
-    public CameraHardwareManager(Context context, NativeBridge bridge, CameraEngine cameraEngine) {
+    public CameraHardwareManager(Context context, V4l2Bridge bridge, CameraEngine cameraEngine) {
         this.context = context;
         this.bridge = bridge;
         this.cameraEngine = cameraEngine;
     }
 
-    public CameraHardwareManager(Context context, NativeBridge bridge) {
+    public CameraHardwareManager(Context context, V4l2Bridge bridge) {
         this(context, bridge, null);
     }
 

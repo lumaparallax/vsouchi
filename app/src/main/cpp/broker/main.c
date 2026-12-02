@@ -35,6 +35,91 @@ static JavaVM *g_jvm = NULL;
 static jclass g_daemon_entry_class = NULL;
 static jmethodID g_request_wake_mid = NULL;
 
+static const BrokerSubsystemOps *g_subsystems[MAX_BROKER_SUBSYSTEMS];
+static int g_subsystem_count = 0;
+
+int broker_register_subsystem(const BrokerSubsystemOps *ops) {
+    if (!ops || g_subsystem_count >= MAX_BROKER_SUBSYSTEMS) {
+        return -1;
+    }
+    g_subsystems[g_subsystem_count++] = ops;
+    return 0;
+}
+
+void broker_subsystems_init_nodes(const char *base_dir) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->init_nodes) {
+            g_subsystems[i]->init_nodes(base_dir);
+        }
+    }
+}
+
+void broker_subsystems_cleanup_nodes(const char *base_dir) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->cleanup_nodes) {
+            g_subsystems[i]->cleanup_nodes(base_dir);
+        }
+    }
+}
+
+int broker_subsystems_get_socket_path(const char *base_dir, char *out_path, size_t max_len) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->get_socket_path &&
+            g_subsystems[i]->get_socket_path(base_dir, out_path, max_len) == 0) {
+            return 0;
+        }
+    }
+    return -1;
+}
+
+void broker_subsystems_init_watchdog(void) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->init_watchdog) {
+            g_subsystems[i]->init_watchdog();
+        }
+    }
+}
+
+int broker_subsystems_validate_index(int device_index) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->validate_device_index &&
+            g_subsystems[i]->validate_device_index(device_index) == 0) {
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int broker_subsystems_handle_command(ClientContext *ctx, uint32_t cmd, const void *payload, size_t payload_len) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->handle_command) {
+            int rc = g_subsystems[i]->handle_command(ctx, cmd, payload, payload_len);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+    }
+    return 0;
+}
+
+void broker_subsystems_on_bridge_reply(ClientContext *ctx, uint32_t cmd, const void *req_payload, size_t req_len,
+                                       int32_t resp_status, const void *resp_payload, size_t resp_len) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->on_bridge_reply) {
+            g_subsystems[i]->on_bridge_reply(ctx, cmd, req_payload, req_len,
+                                             resp_status, resp_payload, resp_len);
+        }
+    }
+}
+
+void broker_subsystems_handle_disconnect(ClientContext *ctx) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->handle_disconnect) {
+            g_subsystems[i]->handle_disconnect(ctx);
+        }
+    }
+}
+
 void broker_trigger_wake(void) {
     if (!g_jvm || !g_daemon_entry_class || !g_request_wake_mid) return;
     JNIEnv *env = NULL;
@@ -189,7 +274,7 @@ static void daemon_signal_handler(int sig) {
         g_server_fd = -1;
     }
 
-    subsystem_cleanup_nodes(base_dir);
+    broker_subsystems_cleanup_nodes(base_dir);
 
     char path[VSOUCHI_PATH_MAX];
     snprintf(path, sizeof(path), "%s/vsouchi.pid", base_dir);
@@ -271,10 +356,10 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
     setvbuf(stdout, NULL, _IOLBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
-    subsystem_init_nodes(base_dir);
+    broker_subsystems_init_nodes(base_dir);
 
     char sock_path[VSOUCHI_PATH_MAX];
-    if (subsystem_get_socket_path(base_dir, sock_path, sizeof(sock_path)) < 0) {
+    if (broker_subsystems_get_socket_path(base_dir, sock_path, sizeof(sock_path)) < 0) {
         _exit(1);
     }
     unlink(sock_path);
@@ -294,7 +379,7 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
     printf("[vSouchi] Virtual Node: %s\n", sock_path);
     fflush(stdout);
 
-    subsystem_init_watchdog();
+    broker_subsystems_init_watchdog();
     int max_clients = get_max_clients_limit();
 
     while (1) {
@@ -355,5 +440,5 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
 
     close(server_fd);
     g_server_fd = -1;
-    subsystem_cleanup_nodes(base_dir);
+    broker_subsystems_cleanup_nodes(base_dir);
 }

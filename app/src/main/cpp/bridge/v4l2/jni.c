@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <android/log.h>
 #include "vsouchi_ipc.h"
+#include "bridge/internal.h"
 #include "bridge/v4l2/internal.h"
 #include "bridge/v4l2/v4l2.h"
 
@@ -130,3 +131,13 @@ int v4l2_jni_dispatch(JNIEnv *env, jobject thiz, int socket_fd, uint32_t client_
     return 0;
 }
 
+static const BridgeSubsystemOps kV4l2BridgeOps = {
+    .name = "v4l2",
+    .init = v4l2_jni_init,
+    .dispatch = v4l2_jni_dispatch,
+    .cleanup = v4l2_jni_cleanup,
+};
+
+__attribute__((constructor)) static void v4l2_bridge_register(void) {
+    bridge_register_subsystem(&kV4l2BridgeOps);
+}

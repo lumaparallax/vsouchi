@@ -189,10 +189,9 @@ static void daemon_signal_handler(int sig) {
         g_server_fd = -1;
     }
 
-    char path[VSOUCHI_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/video0", base_dir);
-    unlink(path);
+    subsystem_cleanup_nodes(base_dir);
 
+    char path[VSOUCHI_PATH_MAX];
     snprintf(path, sizeof(path), "%s/vsouchi.pid", base_dir);
     unlink(path);
 
@@ -241,18 +240,6 @@ static int get_max_clients_limit(void) {
     return 512;
 }
 
-static void write_sysfs_attr(const char *dir, const char *attr, const char *val) {
-    char attr_path[VSOUCHI_PATH_MAX];
-    int n = snprintf(attr_path, sizeof(attr_path), "%s/%s", dir, attr);
-    if (n < 0 || (size_t)n >= sizeof(attr_path)) return;
-
-    int fd = open(attr_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0) {
-        write(fd, val, strlen(val));
-        close(fd);
-    }
-}
-
 JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNIEnv *env, jclass clazz) {
     (*env)->GetJavaVM(env, &g_jvm);
     g_daemon_entry_class = (jclass)(*env)->NewGlobalRef(env, clazz);
@@ -284,33 +271,12 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
     setvbuf(stdout, NULL, _IOLBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
-    char path[VSOUCHI_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/sys", base_dir); mkdir(path, 0777);
-    snprintf(path, sizeof(path), "%s/sys/class", base_dir); mkdir(path, 0777);
-    snprintf(path, sizeof(path), "%s/sys/class/video4linux", base_dir); mkdir(path, 0777);
-
-    snprintf(path, sizeof(path), "%s/run", base_dir); mkdir(path, 0777);
-    snprintf(path, sizeof(path), "%s/run/udev", base_dir); mkdir(path, 0777);
-    snprintf(path, sizeof(path), "%s/run/udev/data", base_dir); mkdir(path, 0777);
-
-    write_sysfs_attr(path, "c81:0",
-                     "I:1000000\n"
-                     "E:ID_V4L_VERSION=2\n"
-                     "E:ID_V4L_PRODUCT=vSouchi Virtual Camera\n"
-                     "E:ID_V4L_CAPABILITIES=:capture:\n"
-                     "G:uaccess\n");
-
-    snprintf(path, sizeof(path), "%s/sys/class/video4linux/video0", base_dir);
-    unlink(path);
-    mkdir(path, 0777);
-
-    write_sysfs_attr(path, "name", "vSouchi Virtual Camera\n");
-    write_sysfs_attr(path, "index", "0\n");
-    write_sysfs_attr(path, "dev", "81:0\n");
-    write_sysfs_attr(path, "uevent", "MAJOR=81\nMINOR=0\nDEVNAME=video0\n");
+    subsystem_init_nodes(base_dir);
 
     char sock_path[VSOUCHI_PATH_MAX];
-    snprintf(sock_path, sizeof(sock_path), "%s/video0", base_dir);
+    if (subsystem_get_socket_path(base_dir, sock_path, sizeof(sock_path)) < 0) {
+        _exit(1);
+    }
     unlink(sock_path);
 
     int server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -389,5 +355,5 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
 
     close(server_fd);
     g_server_fd = -1;
-    unlink(sock_path);
+    subsystem_cleanup_nodes(base_dir);
 }

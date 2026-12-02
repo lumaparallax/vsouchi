@@ -3,27 +3,19 @@
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
-// Handles JNI boundary data caching and the blocking V4L2 IPC socket loop.
+// Handles V4L2 JNI camera registration and callback dispatch hooks.
 #define _GNU_SOURCE
 #include <jni.h>
 #include <string.h>
 #include <stdlib.h>
-#include <unistd.h>
-#include <sys/utsname.h>
 #include <android/log.h>
 #include "vsouchi_ipc.h"
 #include "bridge/v4l2/internal.h"
 #include "bridge/v4l2/v4l2.h"
 
-#ifndef KERNEL_VERSION
-#define KERNEL_VERSION(a,b,c) (((a) << 16) + ((b) << 8) + (c))
-#endif
-
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "vSouchi:BridgeJNI", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "vSouchi:BridgeJNI", __VA_ARGS__)
 
-static int g_socket_fd = -1;
-static uint32_t g_kernel_version = 0;
 char g_device_name[32] = "vSouchi Virtual Camera";
 char g_bus_info[32] = "platform:vsouchi-cam0";
 
@@ -51,23 +43,9 @@ static jmethodID method_onDisconnect = NULL;
 static jmethodID method_onSetControl = NULL;
 static jmethodID method_onSelectInput = NULL;
 
-static uint32_t get_real_kernel_version() {
-    struct utsname un;
-    if (uname(&un) == 0) {
-        int major = 0, minor = 0, rev = 0;
-        sscanf(un.release, "%d.%d.%d", &major, &minor, &rev);
-        return KERNEL_VERSION(major, minor, rev);
-    }
-    return KERNEL_VERSION(5, 10, 0);
-}
-
-JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
-    JNIEnv* env;
-    if ((*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) return -1;
-    return JNI_VERSION_1_6;
-}
-
 JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_NativeBridge_nativeClearCameras(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
     v4l2_clear_cameras();
 }
 
@@ -77,6 +55,7 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_NativeBridge_nat
         jintArray aeFps,
         jint cfa, jboolean hasFocus, jfloat minFocus, jboolean hasExposure,
         jlong minExposure, jlong maxExposure, jint orientation, jint hflip) {
+    (void)thiz;
 
     const char *nameStr = (*env)->GetStringUTFChars(env, deviceName, 0);
     const char *idStr = (*env)->GetStringUTFChars(env, cameraId, 0);
@@ -110,13 +89,7 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_NativeBridge_nat
     (*env)->ReleaseStringUTFChars(env, cameraId, idStr);
 }
 
-JNIEXPORT jboolean JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_NativeBridge_nativeConnect(JNIEnv *env, jobject thiz, jint uds_fd) {
-    if (uds_fd < 0) return JNI_FALSE;
-    g_socket_fd = uds_fd;
-    return JNI_TRUE;
-}
-
-JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_NativeBridge_nativeStartLoop(JNIEnv *env, jobject thiz, jint socket_fd) {
+void v4l2_jni_init(JNIEnv *env, jobject thiz) {
     jclass clazz = (*env)->GetObjectClass(env, thiz);
     method_onStreamOn = (*env)->GetMethodID(env, clazz, "onStreamOn", "(IIII)V");
     method_onStreamOff = (*env)->GetMethodID(env, clazz, "onStreamOff", "()V");
@@ -124,42 +97,36 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_NativeBridge_nat
     method_onSetControl = (*env)->GetMethodID(env, clazz, "onSetControl", "(II)V");
     method_onSelectInput = (*env)->GetMethodID(env, clazz, "onSelectInput", "(I)V");
 
-    if (g_kernel_version == 0) {
-        g_kernel_version = get_real_kernel_version();
-    }
-
     v4l2_start_worker();
-
-    while (1) {
-        IpcOutboundHeader req;
-        if (read_exact(socket_fd, &req, sizeof(IpcOutboundHeader)) != 0) {
-            (*env)->CallVoidMethod(env, thiz, method_onStreamOff);
-            v4l2_stop_worker();
-            v4l2_cleanup();
-            break;
-        }
-
-        int signal = v4l2_handle_command(socket_fd, req.client_fd, req.cmd, g_device_name, g_kernel_version);
-        if (signal < 0) {
-            (*env)->CallVoidMethod(env, thiz, method_onStreamOff);
-            v4l2_stop_worker();
-            v4l2_cleanup();
-            break;
-        }
-
-        if (signal == 1) {
-            (*env)->CallVoidMethod(env, thiz, method_onStreamOn,
-                                   v4l2_get_sensor_width(), v4l2_get_sensor_height(),
-                                   v4l2_get_fps(), v4l2_get_android_format());
-        } else if (signal == 2) {
-            (*env)->CallVoidMethod(env, thiz, method_onStreamOff);
-        } else if (signal == 3) {
-            (*env)->CallVoidMethod(env, thiz, method_onDisconnect);
-        } else if (signal == 4) {
-            (*env)->CallVoidMethod(env, thiz, method_onSetControl, g_last_ctrl_id, g_last_ctrl_val);
-        } else if (signal == 5) {
-            (*env)->CallVoidMethod(env, thiz, method_onSelectInput, g_active_camera_idx);
-        }
-
-    }
 }
+
+void v4l2_jni_cleanup(JNIEnv *env, jobject thiz) {
+    (*env)->CallVoidMethod(env, thiz, method_onStreamOff);
+    v4l2_stop_worker();
+    v4l2_cleanup();
+}
+
+int v4l2_jni_dispatch(JNIEnv *env, jobject thiz, int socket_fd, uint32_t client_fd, uint32_t cmd, uint32_t kernel_version) {
+    int signal = v4l2_handle_command(socket_fd, client_fd, cmd, g_device_name, kernel_version);
+    if (signal < 0) {
+        v4l2_jni_cleanup(env, thiz);
+        return -1;
+    }
+
+    if (signal == 1) {
+        (*env)->CallVoidMethod(env, thiz, method_onStreamOn,
+                               v4l2_get_sensor_width(), v4l2_get_sensor_height(),
+                               v4l2_get_fps(), v4l2_get_android_format());
+    } else if (signal == 2) {
+        (*env)->CallVoidMethod(env, thiz, method_onStreamOff);
+    } else if (signal == 3) {
+        (*env)->CallVoidMethod(env, thiz, method_onDisconnect);
+    } else if (signal == 4) {
+        (*env)->CallVoidMethod(env, thiz, method_onSetControl, g_last_ctrl_id, g_last_ctrl_val);
+    } else if (signal == 5) {
+        (*env)->CallVoidMethod(env, thiz, method_onSelectInput, g_active_camera_idx);
+    }
+
+    return 0;
+}
+

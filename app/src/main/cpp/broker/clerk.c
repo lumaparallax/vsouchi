@@ -5,6 +5,7 @@
 
 // Generic routing loop for shim clients. Forwards commands to Bridge and returns replies.
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/uio.h>
@@ -40,6 +41,14 @@ void* clerk_thread_func(void* arg) {
         write(client_fd, &proto_err, sizeof(int32_t));
         goto cleanup;
     }
+
+    if (broker_subsystems_validate_index((int)hs.video_index) < 0) {
+        printf("[Broker] Invalid video index %u from client FD %d.\n", hs.video_index, client_fd);
+        int32_t dev_err = -ENODEV;
+        write(client_fd, &dev_err, sizeof(int32_t));
+        goto cleanup;
+    }
+    ctx->video_index = (int)hs.video_index;
 
     int32_t ack = 0;
     if (write(client_fd, &ack, sizeof(int32_t)) <= 0) {
@@ -84,10 +93,11 @@ void* clerk_thread_func(void* arg) {
 
         if (n >= sizeof(uint32_t)) {
             uint32_t cmd = *(uint32_t*)buf;
+            const void *payload = buf + sizeof(uint32_t);
+            size_t payload_len = (size_t)n - sizeof(uint32_t);
 
-            if (subsystem_validate_command(client_fd, cmd) < 0) {
-                int32_t ebusy = -EBUSY;
-                write(client_fd, &ebusy, sizeof(int32_t));
+            int sub_rc = broker_subsystems_handle_command(ctx, cmd, payload, payload_len);
+            if (sub_rc != 0) {
                 continue;
             }
 
@@ -107,7 +117,7 @@ void* clerk_thread_func(void* arg) {
             }
             struct iovec iov[2];
             iov[0].iov_base = &hdr; iov[0].iov_len = sizeof(hdr);
-            iov[1].iov_base = buf + sizeof(uint32_t); iov[1].iov_len = n - sizeof(uint32_t);
+            iov[1].iov_base = (void *)payload; iov[1].iov_len = payload_len;
             writev(g_bridge_fd, iov, (iov[1].iov_len > 0) ? 2 : 1);
             pthread_mutex_unlock(&g_bridge_tx_mutex);
 
@@ -139,6 +149,9 @@ void* clerk_thread_func(void* arg) {
                 break;
             }
 
+            broker_subsystems_on_bridge_reply(ctx, cmd, payload, payload_len,
+                                              ctx->resp_status, ctx->resp_payload, ctx->resp_size);
+
             struct iovec riov[2];
             riov[0].iov_base = &ctx->resp_status; riov[0].iov_len = sizeof(int32_t);
             riov[1].iov_base = ctx->resp_payload; riov[1].iov_len = ctx->resp_size;
@@ -151,7 +164,14 @@ void* clerk_thread_func(void* arg) {
     }
 cleanup:
     printf("[Broker] Shim (FD %d) cleaned up.\n", client_fd);
-    subsystem_handle_disconnect(client_fd);
+    broker_subsystems_handle_disconnect(ctx);
+
+    pthread_mutex_lock(&g_clients_mutex);
+    if (ctx->prev) ctx->prev->next = ctx->next;
+    else g_clients_head = ctx->next;
+    if (ctx->next) ctx->next->prev = ctx->prev;
+    g_active_clients--;
+    pthread_mutex_unlock(&g_clients_mutex);
 
     pthread_mutex_lock(&ctx->lock);
     for (int i = ctx->fd_send_index; i < ctx->fd_count; i++) {
@@ -164,9 +184,9 @@ cleanup:
     ctx->fd_send_index = 0;
     pthread_mutex_unlock(&ctx->lock);
 
-    pthread_mutex_lock(&g_clients_mutex);
-    ctx->active = 0;
+    pthread_mutex_destroy(&ctx->lock);
+    pthread_cond_destroy(&ctx->cond);
     close(client_fd);
-    pthread_mutex_unlock(&g_clients_mutex);
+    free(ctx);
     return NULL;
 }

@@ -15,12 +15,14 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <signal.h>
 #include <errno.h>
 #include <time.h>
 #include "broker/internal.h"
 
-ClientContext g_clients[MAX_CLIENTS];
+ClientContext *g_clients_head = NULL;
+int g_active_clients = 0;
 pthread_mutex_t g_clients_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 int g_bridge_fd = -1;
@@ -32,6 +34,91 @@ static int g_server_fd = -1;
 static JavaVM *g_jvm = NULL;
 static jclass g_daemon_entry_class = NULL;
 static jmethodID g_request_wake_mid = NULL;
+
+static const BrokerSubsystemOps *g_subsystems[MAX_BROKER_SUBSYSTEMS];
+static int g_subsystem_count = 0;
+
+int broker_register_subsystem(const BrokerSubsystemOps *ops) {
+    if (!ops || g_subsystem_count >= MAX_BROKER_SUBSYSTEMS) {
+        return -1;
+    }
+    g_subsystems[g_subsystem_count++] = ops;
+    return 0;
+}
+
+void broker_subsystems_init_nodes(const char *base_dir) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->init_nodes) {
+            g_subsystems[i]->init_nodes(base_dir);
+        }
+    }
+}
+
+void broker_subsystems_cleanup_nodes(const char *base_dir) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->cleanup_nodes) {
+            g_subsystems[i]->cleanup_nodes(base_dir);
+        }
+    }
+}
+
+int broker_subsystems_get_socket_path(const char *base_dir, char *out_path, size_t max_len) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->get_socket_path &&
+            g_subsystems[i]->get_socket_path(base_dir, out_path, max_len) == 0) {
+            return 0;
+        }
+    }
+    return -1;
+}
+
+void broker_subsystems_init_watchdog(void) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->init_watchdog) {
+            g_subsystems[i]->init_watchdog();
+        }
+    }
+}
+
+int broker_subsystems_validate_index(int device_index) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->validate_device_index &&
+            g_subsystems[i]->validate_device_index(device_index) == 0) {
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int broker_subsystems_handle_command(ClientContext *ctx, uint32_t cmd, const void *payload, size_t payload_len) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->handle_command) {
+            int rc = g_subsystems[i]->handle_command(ctx, cmd, payload, payload_len);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+    }
+    return 0;
+}
+
+void broker_subsystems_on_bridge_reply(ClientContext *ctx, uint32_t cmd, const void *req_payload, size_t req_len,
+                                       int32_t resp_status, const void *resp_payload, size_t resp_len) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->on_bridge_reply) {
+            g_subsystems[i]->on_bridge_reply(ctx, cmd, req_payload, req_len,
+                                             resp_status, resp_payload, resp_len);
+        }
+    }
+}
+
+void broker_subsystems_handle_disconnect(ClientContext *ctx) {
+    for (int i = 0; i < g_subsystem_count; i++) {
+        if (g_subsystems[i]->handle_disconnect) {
+            g_subsystems[i]->handle_disconnect(ctx);
+        }
+    }
+}
 
 void broker_trigger_wake(void) {
     if (!g_jvm || !g_daemon_entry_class || !g_request_wake_mid) return;
@@ -105,23 +192,26 @@ void* router_thread_func(void* arg) {
             }
         }
 
-        ClientContext *ctx = NULL;
-        pthread_mutex_lock(&g_clients_mutex);
-        for (int i = 0; i < MAX_CLIENTS; i++) {
-            if (g_clients[i].active && g_clients[i].client_fd == hdr.client_fd) {
-                ctx = &g_clients[i]; break;
-            }
-        }
-        pthread_mutex_unlock(&g_clients_mutex);
-
         char temp_payload[MAX_PAYLOAD];
         if (hdr.payload_size > 0) {
             int remaining = hdr.payload_size;
             int offset = 0;
             while (remaining > 0) {
                 int r = read(bridge_fd, temp_payload + offset, remaining);
-                if (r <= 0) goto bridge_died;
+                if (r <= 0) {
+                    for (int i = 0; i < fd_count; i++) close(fds[i]);
+                    goto bridge_died;
+                }
                 remaining -= r; offset += r;
+            }
+        }
+
+        pthread_mutex_lock(&g_clients_mutex);
+        ClientContext *ctx = NULL;
+        for (ClientContext *cur = g_clients_head; cur != NULL; cur = cur->next) {
+            if (cur->client_fd == (int)hdr.client_fd) {
+                ctx = cur;
+                break;
             }
         }
 
@@ -139,8 +229,9 @@ void* router_thread_func(void* arg) {
             pthread_cond_signal(&ctx->cond);
             pthread_mutex_unlock(&ctx->lock);
         } else {
-            for(int i=0; i<fd_count; i++) close(fds[i]);
+            for (int i = 0; i < fd_count; i++) close(fds[i]);
         }
+        pthread_mutex_unlock(&g_clients_mutex);
     }
 
 bridge_died:
@@ -157,14 +248,12 @@ bridge_died:
     pthread_mutex_unlock(&g_bridge_tx_mutex);
 
     pthread_mutex_lock(&g_clients_mutex);
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (g_clients[i].active) {
-            pthread_mutex_lock(&g_clients[i].lock);
-            g_clients[i].fatal_error = 1;
-            g_clients[i].response_ready = 1;
-            pthread_cond_signal(&g_clients[i].cond);
-            pthread_mutex_unlock(&g_clients[i].lock);
-        }
+    for (ClientContext *cur = g_clients_head; cur != NULL; cur = cur->next) {
+        pthread_mutex_lock(&cur->lock);
+        cur->fatal_error = 1;
+        cur->response_ready = 1;
+        pthread_cond_signal(&cur->cond);
+        pthread_mutex_unlock(&cur->lock);
     }
     pthread_mutex_unlock(&g_clients_mutex);
     return NULL;
@@ -185,10 +274,9 @@ static void daemon_signal_handler(int sig) {
         g_server_fd = -1;
     }
 
-    char path[VSOUCHI_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/video0", base_dir);
-    unlink(path);
+    broker_subsystems_cleanup_nodes(base_dir);
 
+    char path[VSOUCHI_PATH_MAX];
     snprintf(path, sizeof(path), "%s/vsouchi.pid", base_dir);
     unlink(path);
 
@@ -226,16 +314,15 @@ JNIEXPORT jint JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_nativeGet
     return sv[1];
 }
 
-static void write_sysfs_attr(const char *dir, const char *attr, const char *val) {
-    char attr_path[VSOUCHI_PATH_MAX];
-    int n = snprintf(attr_path, sizeof(attr_path), "%s/%s", dir, attr);
-    if (n < 0 || (size_t)n >= sizeof(attr_path)) return;
-
-    int fd = open(attr_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0) {
-        write(fd, val, strlen(val));
-        close(fd);
+static int get_max_clients_limit(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        int limit = (int)(rl.rlim_cur / 2);
+        if (limit < 64) return 64;
+        if (limit > 4096) return 4096;
+        return limit;
     }
+    return 512;
 }
 
 JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNIEnv *env, jclass clazz) {
@@ -269,33 +356,12 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
     setvbuf(stdout, NULL, _IOLBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
-    char path[VSOUCHI_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/sys", base_dir); mkdir(path, 0777);
-    snprintf(path, sizeof(path), "%s/sys/class", base_dir); mkdir(path, 0777);
-    snprintf(path, sizeof(path), "%s/sys/class/video4linux", base_dir); mkdir(path, 0777);
-
-    snprintf(path, sizeof(path), "%s/run", base_dir); mkdir(path, 0777);
-    snprintf(path, sizeof(path), "%s/run/udev", base_dir); mkdir(path, 0777);
-    snprintf(path, sizeof(path), "%s/run/udev/data", base_dir); mkdir(path, 0777);
-
-    write_sysfs_attr(path, "c81:0",
-                     "I:1000000\n"
-                     "E:ID_V4L_VERSION=2\n"
-                     "E:ID_V4L_PRODUCT=vSouchi Virtual Camera\n"
-                     "E:ID_V4L_CAPABILITIES=:capture:\n"
-                     "G:uaccess\n");
-
-    snprintf(path, sizeof(path), "%s/sys/class/video4linux/video0", base_dir);
-    unlink(path);
-    mkdir(path, 0777);
-
-    write_sysfs_attr(path, "name", "vSouchi Virtual Camera\n");
-    write_sysfs_attr(path, "index", "0\n");
-    write_sysfs_attr(path, "dev", "81:0\n");
-    write_sysfs_attr(path, "uevent", "MAJOR=81\nMINOR=0\nDEVNAME=video0\n");
+    broker_subsystems_init_nodes(base_dir);
 
     char sock_path[VSOUCHI_PATH_MAX];
-    snprintf(sock_path, sizeof(sock_path), "%s/video0", base_dir);
+    if (broker_subsystems_get_socket_path(base_dir, sock_path, sizeof(sock_path)) < 0) {
+        _exit(1);
+    }
     unlink(sock_path);
 
     int server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -313,18 +379,19 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
     printf("[vSouchi] Virtual Node: %s\n", sock_path);
     fflush(stdout);
 
-    subsystem_init_watchdog();
+    broker_subsystems_init_watchdog();
+    int max_clients = get_max_clients_limit();
 
     while (1) {
         int new_fd = accept(server_fd, NULL, NULL);
         if (new_fd >= 0) {
             pthread_mutex_lock(&g_clients_mutex);
             ClientContext *ctx = NULL;
-            for (int i = 0; i < MAX_CLIENTS; i++) {
-                if (!g_clients[i].active) {
-                    ctx = &g_clients[i];
-                    ctx->active = 1;
+            if (g_active_clients < max_clients) {
+                ctx = (ClientContext *)calloc(1, sizeof(ClientContext));
+                if (ctx) {
                     ctx->client_fd = new_fd;
+                    ctx->video_index = -1;
                     ctx->response_ready = 0;
                     ctx->fatal_error = 0;
                     ctx->fd_count = 0;
@@ -332,7 +399,14 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
 
                     pthread_mutex_init(&ctx->lock, NULL);
                     pthread_cond_init(&ctx->cond, NULL);
-                    break;
+
+                    ctx->prev = NULL;
+                    ctx->next = g_clients_head;
+                    if (g_clients_head) {
+                        g_clients_head->prev = ctx;
+                    }
+                    g_clients_head = ctx;
+                    g_active_clients++;
                 }
             }
             pthread_mutex_unlock(&g_clients_mutex);
@@ -341,10 +415,23 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
                 printf("[Broker] Shim connected (FD %d).\n", new_fd);
                 fflush(stdout);
                 pthread_t clerk_tid;
-                pthread_create(&clerk_tid, NULL, clerk_thread_func, ctx);
-                pthread_detach(clerk_tid);
+                if (pthread_create(&clerk_tid, NULL, clerk_thread_func, ctx) == 0) {
+                    pthread_detach(clerk_tid);
+                } else {
+                    pthread_mutex_lock(&g_clients_mutex);
+                    if (ctx->prev) ctx->prev->next = ctx->next;
+                    else g_clients_head = ctx->next;
+                    if (ctx->next) ctx->next->prev = ctx->prev;
+                    g_active_clients--;
+                    pthread_mutex_unlock(&g_clients_mutex);
+
+                    pthread_mutex_destroy(&ctx->lock);
+                    pthread_cond_destroy(&ctx->cond);
+                    free(ctx);
+                    close(new_fd);
+                }
             } else {
-                printf("[Broker] Max clients reached. Rejecting connection.\n");
+                printf("[Broker] Max clients (%d) reached. Rejecting connection.\n", max_clients);
                 fflush(stdout);
                 close(new_fd);
             }
@@ -353,5 +440,5 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
 
     close(server_fd);
     g_server_fd = -1;
-    unlink(sock_path);
+    broker_subsystems_cleanup_nodes(base_dir);
 }

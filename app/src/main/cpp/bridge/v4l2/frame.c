@@ -351,7 +351,7 @@ static void onImageAvailableCallback(void* context, AImageReader* reader) {
     v4l2_push_filled_buffer(index);
 }
 
-JNIEXPORT jobject JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_NativeBridge_nativeCreateImageReader(JNIEnv *env, jobject thiz, jint width, jint height, jint format, jint max_images) {
+JNIEXPORT jobject JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_V4l2Bridge_nativeCreateImageReader(JNIEnv *env, jobject thiz, jint width, jint height, jint format, jint max_images) {
     if (g_ndk_reader != NULL) {
         AImageReader_delete(g_ndk_reader);
         g_ndk_reader = NULL;
@@ -383,7 +383,7 @@ JNIEXPORT jobject JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_NativeBridge_
     return ANativeWindow_toSurface(env, native_window);
 }
 
-JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_NativeBridge_nativeDestroyImageReader(JNIEnv *env, jobject thiz) {
+JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_V4l2Bridge_nativeDestroyImageReader(JNIEnv *env, jobject thiz) {
     if (g_ndk_reader != NULL) {
         AImageReader_delete(g_ndk_reader);
         g_ndk_reader = NULL;

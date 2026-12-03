@@ -19,7 +19,7 @@ import io.github.lumaparallax.vsouchi.Logger;
 public class CameraEngine {
     private static final String TAG = "vSouchi:Camera";
     private final Context context;
-    private final NativeBridge bridge;
+    private final V4l2Bridge bridge;
     private final CaptureSessionController sessionController;
 
     private CameraDevice cameraDevice;
@@ -37,7 +37,7 @@ public class CameraEngine {
     private int activeFormat = ImageFormat.YUV_420_888;
     private int targetCameraIndex = 0;
 
-    public CameraEngine(Context context, NativeBridge bridge) {
+    public CameraEngine(Context context, V4l2Bridge bridge) {
         this.context = context;
         this.bridge = bridge;
         this.sessionController = new CaptureSessionController();

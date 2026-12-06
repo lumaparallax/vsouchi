@@ -561,6 +561,17 @@ long syscall(long number, ...) {
             return (long)mmap((void *)a1, (size_t)a2, (int)a3, (int)a4, fd, (off_t)a6);
         }
     }
+#ifdef SYS_open
+    else if (number == SYS_open) {
+        for (int i = 0; i < g_subsystem_count; i++) {
+            if (g_subsystems[i]->open) {
+                int handled = 0;
+                int vfd = g_subsystems[i]->open((const char *)a1, (int)a2, (mode_t)a3, &handled);
+                if (handled) return (long)vfd;
+            }
+        }
+    }
+#endif
     else if (number == SYS_openat) {
         for (int i = 0; i < g_subsystem_count; i++) {
             if (g_subsystems[i]->syscall_openat) {
@@ -570,6 +581,11 @@ long syscall(long number, ...) {
             }
         }
     }
+#ifdef SYS_close
+    else if (number == SYS_close) {
+        return (long)close((int)a1);
+    }
+#endif
 #ifdef SYS_readlinkat
     else if (number == SYS_readlinkat) {
         for (int i = 0; i < g_subsystem_count; i++) {

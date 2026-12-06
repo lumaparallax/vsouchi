@@ -189,44 +189,46 @@ static int provide_virtual_uevent(int minor) {
     return -1;
 }
 
-static int translate_sysfs_path(const char *pathname, char *out_path, size_t max_len) {
-    if (!pathname) return 0;
+static int translate_sysfs_path(const char *pathname, char *out, size_t out_size) {
+    if (!pathname || !out || out_size == 0) return 0;
+
     const char *base_dir = vsouchi_get_vdev_path();
+    if (!base_dir) return 0;
 
-    if (strncmp(pathname, "/sys/class/video4linux", 22) == 0 &&
-        (pathname[22] == '\0' || pathname[22] == '/')) {
-        int n = snprintf(out_path, max_len, "%s/sys/%s", base_dir, pathname + 5);
-        return (n >= 0 && (size_t)n < max_len) ? 1 : 0;
+    const char *class_prefix = "/sys/class/video4linux";
+    size_t class_len = strlen(class_prefix);
+    if (strncmp(pathname, class_prefix, class_len) == 0 &&
+        (pathname[class_len] == '\0' || pathname[class_len] == '/')) {
+        int n = snprintf(out, out_size, "%s/sys/class/video4linux%s", base_dir, pathname + class_len);
+        return (n >= 0 && (size_t)n < out_size) ? 1 : 0;
     }
 
-    if (strncmp(pathname, "/sys/devices/virtual/video4linux", 32) == 0 &&
-        (pathname[32] == '\0' || pathname[32] == '/')) {
-        int n = snprintf(out_path, max_len, "%s/sys/class/video4linux%s", base_dir, pathname + 32);
-        return (n >= 0 && (size_t)n < max_len) ? 1 : 0;
+    const char *dev_prefix = "/sys/devices/virtual/video4linux";
+    size_t dev_len = strlen(dev_prefix);
+    if (strncmp(pathname, dev_prefix, dev_len) == 0 &&
+        (pathname[dev_len] == '\0' || pathname[dev_len] == '/')) {
+        int n = snprintf(out, out_size, "%s/sys/devices/virtual/video4linux%s", base_dir, pathname + dev_len);
+        return (n >= 0 && (size_t)n < out_size) ? 1 : 0;
     }
 
-    if (strncmp(pathname, "/sys/dev/char/81:", 17) == 0) {
-        const char *rest = pathname + 17;
-        if (*rest < '0' || *rest > '9') return 0;
+    const char *char_prefix = "/sys/dev/char/81:";
+    size_t char_len = strlen(char_prefix);
+    if (strncmp(pathname, char_prefix, char_len) == 0) {
+        char *endptr = NULL;
+        long minor = strtol(pathname + char_len, &endptr, 10);
+        if (endptr != pathname + char_len && minor >= 0 &&
+            (*endptr == '\0' || *endptr == '/')) {
+            char vpath[VSOUCHI_PATH_MAX];
+            int vn = snprintf(vpath, sizeof(vpath), "%s/video%ld", base_dir, minor);
+            if (vn < 0 || (size_t)vn >= sizeof(vpath)) return 0;
+            if (!(real_access ? (real_access(vpath, F_OK) == 0) : (access(vpath, F_OK) == 0))) {
+                return 0;
+            }
 
-        int minor = atoi(rest);
-        while (*rest >= '0' && *rest <= '9') rest++;
-        if (*rest != '\0' && *rest != '/') return 0;
-
-        char vpath[VSOUCHI_PATH_MAX];
-        int vn = snprintf(vpath, sizeof(vpath), "%s/video%d", base_dir, minor);
-        if (vn < 0 || (size_t)vn >= sizeof(vpath)) return 0;
-        if (!(real_access ? (real_access(vpath, F_OK) == 0) : (access(vpath, F_OK) == 0))) {
-            return 0;
+            int n = snprintf(out, out_size, "%s/sys/devices/virtual/video4linux/video%ld%s",
+                             base_dir, minor, endptr);
+            return (n >= 0 && (size_t)n < out_size) ? 1 : 0;
         }
-
-        int n;
-        if (strcmp(rest, "/device") == 0) {
-            n = snprintf(out_path, max_len, "%s/sys/class/video4linux", base_dir);
-        } else {
-            n = snprintf(out_path, max_len, "%s/sys/class/video4linux/video%d%s", base_dir, minor, rest);
-        }
-        return (n >= 0 && (size_t)n < max_len) ? 1 : 0;
     }
 
     return 0;

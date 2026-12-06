@@ -10,7 +10,9 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <time.h>
+#include <poll.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
 #include <linux/videodev2.h>
 #include "broker/internal.h"
@@ -45,6 +47,35 @@ static void send_local_reply(int client_fd, int32_t status, const void *payload,
         count = 2;
     }
     writev(client_fd, iov, count);
+}
+
+static int is_client_fd_disconnected(int fd) {
+    if (fd < 0) return 1;
+
+    struct pollfd pfd = {
+        .fd = fd,
+        .events = POLLIN
+    };
+    int rc = poll(&pfd, 1, 0);
+    if (rc < 0) {
+        return (errno == EBADF);
+    }
+    if (rc > 0) {
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            return 1;
+        }
+        if (pfd.revents & POLLIN) {
+            char peek_byte;
+            ssize_t n = recv(fd, &peek_byte, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (n == 0) {
+                return 1;
+            }
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 static void* disconnect_watchdog_func(void* arg) {
@@ -107,6 +138,10 @@ static void v4l2_init_nodes(const char *base_dir) {
     snprintf(path, sizeof(path), "%s/sys/class", base_dir); mkdir(path, 0777);
     snprintf(path, sizeof(path), "%s/sys/class/video4linux", base_dir); mkdir(path, 0777);
 
+    snprintf(path, sizeof(path), "%s/sys/devices", base_dir); mkdir(path, 0777);
+    snprintf(path, sizeof(path), "%s/sys/devices/virtual", base_dir); mkdir(path, 0777);
+    snprintf(path, sizeof(path), "%s/sys/devices/virtual/video4linux", base_dir); mkdir(path, 0777);
+
     snprintf(path, sizeof(path), "%s/run", base_dir); mkdir(path, 0777);
     snprintf(path, sizeof(path), "%s/run/udev", base_dir); mkdir(path, 0777);
     snprintf(path, sizeof(path), "%s/run/udev/data", base_dir); mkdir(path, 0777);
@@ -118,14 +153,24 @@ static void v4l2_init_nodes(const char *base_dir) {
                      "E:ID_V4L_CAPABILITIES=:capture:\n"
                      "G:uaccess\n");
 
-    snprintf(path, sizeof(path), "%s/sys/class/video4linux/video0", base_dir);
-    unlink(path);
+    snprintf(path, sizeof(path), "%s/sys/devices/virtual/video4linux/video0", base_dir);
     mkdir(path, 0777);
 
     write_sysfs_attr(path, "name", "vSouchi Virtual Camera\n");
     write_sysfs_attr(path, "index", "0\n");
     write_sysfs_attr(path, "dev", "81:0\n");
     write_sysfs_attr(path, "uevent", "MAJOR=81\nMINOR=0\nDEVNAME=video0\n");
+
+    /* Remove any legacy directory layout before creating the class symlink */
+    snprintf(path, sizeof(path), "%s/sys/class/video4linux/video0/name", base_dir); unlink(path);
+    snprintf(path, sizeof(path), "%s/sys/class/video4linux/video0/index", base_dir); unlink(path);
+    snprintf(path, sizeof(path), "%s/sys/class/video4linux/video0/dev", base_dir); unlink(path);
+    snprintf(path, sizeof(path), "%s/sys/class/video4linux/video0/uevent", base_dir); unlink(path);
+
+    snprintf(path, sizeof(path), "%s/sys/class/video4linux/video0", base_dir);
+    rmdir(path);
+    unlink(path);
+    symlink("../../devices/virtual/video4linux/video0", path);
 }
 
 static int v4l2_get_socket_path(const char *base_dir, char *out_path, size_t max_len) {
@@ -183,7 +228,46 @@ static int v4l2_handle_command(ClientContext *ctx, uint32_t cmd, const void *pay
     }
 
     V4L2VideoDevice *dev = &g_video_devices[ctx->video_index];
+    int reclaim_was_streaming = 0;
+
     pthread_mutex_lock(&dev->lock);
+
+    if (dev->prio_owner_fd != -1 && dev->prio_owner_fd != ctx->client_fd &&
+        is_client_fd_disconnected(dev->prio_owner_fd)) {
+        dev->prio_owner_fd = -1;
+        dev->current_prio = V4L2_PRIORITY_DEFAULT;
+    }
+
+    if (dev->stream_owner_fd != -1 && dev->stream_owner_fd != ctx->client_fd &&
+        is_client_fd_disconnected(dev->stream_owner_fd)) {
+        printf("[Broker/V4L2] video%d: Reclaiming stream ownership from disconnected FD %d.\n",
+               dev->video_index, dev->stream_owner_fd);
+        reclaim_was_streaming = dev->is_streaming;
+        dev->stream_owner_fd = -1;
+        dev->is_streaming = 0;
+        if (dev->hardware_warm) {
+            dev->watchdog_pending = 1;
+            pthread_cond_signal(&dev->watchdog_cond);
+        }
+    }
+
+    if (reclaim_was_streaming) {
+        pthread_mutex_unlock(&dev->lock);
+
+        IpcOutboundHeader hdr = { .client_fd = 0, .cmd = CMD_STREAMOFF };
+        int buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        struct iovec iov[2] = {
+            { .iov_base = &hdr, .iov_len = sizeof(hdr) },
+            { .iov_base = &buf_type, .iov_len = sizeof(buf_type) }
+        };
+        pthread_mutex_lock(&g_bridge_tx_mutex);
+        if (g_bridge_fd >= 0) {
+            writev(g_bridge_fd, iov, 2);
+        }
+        pthread_mutex_unlock(&g_bridge_tx_mutex);
+
+        pthread_mutex_lock(&dev->lock);
+    }
 
     if (cmd == CMD_G_PRIORITY) {
         uint32_t prio = (uint32_t)dev->current_prio;

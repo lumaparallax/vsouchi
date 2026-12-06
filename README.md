@@ -83,10 +83,12 @@ _vSouchi_ aims to remain unprivileged and purely in userspace by emulating virtu
   - [x] Termux PRoot and glibc environment support
   - [x] Zero-failure pass on `v4l2-compliance` test suite
 - **v1.0.0..v2.0.0:**
-  - [ ] **Phase 1:** Extend Device Node Framework for Multi-Node Management
-  - [ ] **Phase 2:** Remaining V4L2 User Controls and Userspace v4l2loopback ABI Support
-- **v2.0.0..v3.0.0:** Rootless Virtual ALSA Node (`/dev/snd/*`)
-- **v3.0.0+:** *TBD*
+  - Extensible device node framework for multi-node management
+  - Dedicated V4L2 video nodes (`/dev/video*`) per camera
+- **v2.1.0:** Expanded V4L2 camera and user controls
+- **v2.2.0:** Userspace `v4l2loopback` ABI support
+- **v2.3.0:** Android screen capture via `MediaProjection` as a virtual V4L2 node
+- **v2.4.0+:** Additional subsystems `{ALSA, IIO, evdev, ...}`
 
 ---
 
@@ -150,6 +152,7 @@ To avoid typing `LD_PRELOAD` before every command, export the shim in your `~/.b
 export LD_PRELOAD="$HOME/.vsouchi/libvsouchi.so${LD_PRELOAD:+:$LD_PRELOAD}"
 ```
 
+> [!TIP]
 > If you experience frame stalls or background freezes, disable battery optimizations for vSouchi app in Android Settings.
 
 ### For PRoot

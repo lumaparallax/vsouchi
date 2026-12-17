@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
-// Handles node creation, socket binding, and daemon lifecycle.
+// Master control-plane mailroom, per-provider stream routers, and multi-node accept loop.
 #include <jni.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,110 +14,153 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/uio.h>
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <signal.h>
 #include <errno.h>
 #include <time.h>
+#include <poll.h>
 #include "broker/internal.h"
 
 ClientContext *g_clients_head = NULL;
 int g_active_clients = 0;
 pthread_mutex_t g_clients_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-int g_bridge_fd = -1;
-pthread_mutex_t g_bridge_tx_mutex = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t g_bridge_cond = PTHREAD_COND_INITIALIZER;
+int g_master_bridge_fd = -1;
+pthread_mutex_t g_master_tx_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t g_master_cond = PTHREAD_COND_INITIALIZER;
 
 static int g_lock_fd = -1;
-static int g_server_fd = -1;
 static JavaVM *g_jvm = NULL;
 static jclass g_daemon_entry_class = NULL;
 static jmethodID g_request_wake_mid = NULL;
 
-static const BrokerSubsystemOps *g_subsystems[MAX_BROKER_SUBSYSTEMS];
-static int g_subsystem_count = 0;
-
-int broker_register_subsystem(const BrokerSubsystemOps *ops) {
-    if (!ops || g_subsystem_count >= MAX_BROKER_SUBSYSTEMS) {
-        return -1;
-    }
-    g_subsystems[g_subsystem_count++] = ops;
-    return 0;
-}
-
-void broker_subsystems_init_nodes(const char *base_dir) {
-    for (int i = 0; i < g_subsystem_count; i++) {
-        if (g_subsystems[i]->init_nodes) {
-            g_subsystems[i]->init_nodes(base_dir);
+static ssize_t read_exact_fd(int fd, void *buf, size_t count) {
+    size_t total = 0;
+    char *p = (char *)buf;
+    while (total < count) {
+        ssize_t r = read(fd, p + total, count - total);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
         }
+        if (r == 0) return 0;
+        total += (size_t)r;
     }
+    return (ssize_t)total;
 }
 
-void broker_subsystems_cleanup_nodes(const char *base_dir) {
-    for (int i = 0; i < g_subsystem_count; i++) {
-        if (g_subsystems[i]->cleanup_nodes) {
-            g_subsystems[i]->cleanup_nodes(base_dir);
-        }
-    }
-}
+static ssize_t recv_header_with_fds(int fd, void *hdr_buf, size_t hdr_size,
+                                    int *out_fds, int max_fds, int *out_fd_count) {
+    *out_fd_count = 0;
 
-int broker_subsystems_get_socket_path(const char *base_dir, char *out_path, size_t max_len) {
-    for (int i = 0; i < g_subsystem_count; i++) {
-        if (g_subsystems[i]->get_socket_path &&
-            g_subsystems[i]->get_socket_path(base_dir, out_path, max_len) == 0) {
-            return 0;
-        }
-    }
-    return -1;
-}
+    struct msghdr msg = {0};
+    struct iovec iov[1] = {{ hdr_buf, hdr_size }};
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
 
-void broker_subsystems_init_watchdog(void) {
-    for (int i = 0; i < g_subsystem_count; i++) {
-        if (g_subsystems[i]->init_watchdog) {
-            g_subsystems[i]->init_watchdog();
-        }
-    }
-}
+    char cmsg_buf[CMSG_SPACE(32 * sizeof(int))] = {0};
+    msg.msg_control = cmsg_buf;
+    msg.msg_controllen = sizeof(cmsg_buf);
 
-int broker_subsystems_validate_index(int device_index) {
-    for (int i = 0; i < g_subsystem_count; i++) {
-        if (g_subsystems[i]->validate_device_index &&
-            g_subsystems[i]->validate_device_index(device_index) == 0) {
-            return 0;
-        }
+    ssize_t n = 0;
+    while (1) {
+        n = recvmsg(fd, &msg, 0);
+        if (n < 0 && errno == EINTR) continue;
+        break;
     }
-    return -1;
-}
+    if (n <= 0) return n;
 
-int broker_subsystems_handle_command(ClientContext *ctx, uint32_t cmd, const void *payload, size_t payload_len) {
-    for (int i = 0; i < g_subsystem_count; i++) {
-        if (g_subsystems[i]->handle_command) {
-            int rc = g_subsystems[i]->handle_command(ctx, cmd, payload, payload_len);
-            if (rc != 0) {
-                return rc;
+    struct cmsghdr *cmsg;
+    for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            int count = (int)((cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+            int *src_fds = (int *)CMSG_DATA(cmsg);
+            int copy_count = (count > max_fds) ? max_fds : count;
+            if (copy_count > 0) {
+                memcpy(out_fds, src_fds, (size_t)copy_count * sizeof(int));
             }
+            for (int i = copy_count; i < count; i++) {
+                if (src_fds[i] >= 0) close(src_fds[i]);
+            }
+            *out_fd_count = copy_count;
+            break;
         }
     }
-    return 0;
+
+    if ((size_t)n < hdr_size) {
+        ssize_t rem = read_exact_fd(fd, (char *)hdr_buf + n, hdr_size - (size_t)n);
+        if (rem <= 0) {
+            for (int i = 0; i < *out_fd_count; i++) {
+                if (out_fds[i] >= 0) close(out_fds[i]);
+            }
+            *out_fd_count = 0;
+            return rem;
+        }
+    }
+
+    return (ssize_t)hdr_size;
 }
 
-void broker_subsystems_on_bridge_reply(ClientContext *ctx, uint32_t cmd, const void *req_payload, size_t req_len,
-                                       int32_t resp_status, const void *resp_payload, size_t resp_len) {
-    for (int i = 0; i < g_subsystem_count; i++) {
-        if (g_subsystems[i]->on_bridge_reply) {
-            g_subsystems[i]->on_bridge_reply(ctx, cmd, req_payload, req_len,
-                                             resp_status, resp_payload, resp_len);
-        }
+static void send_master_ctrl_reply(int master_fd, uint32_t msg_type, uint32_t req_id,
+                                   int32_t status, const void *payload, uint32_t payload_size) {
+    IpcCtrlHeader reply = {
+        .msg_type     = msg_type,
+        .flags        = CTRL_FLAG_REPLY,
+        .req_id       = req_id,
+        .status       = status,
+        .payload_size = payload_size
+    };
+
+    struct iovec iov[2];
+    iov[0].iov_base = &reply;
+    iov[0].iov_len = sizeof(reply);
+    int iov_cnt = 1;
+    if (payload && payload_size > 0) {
+        iov[1].iov_base = (void *)payload;
+        iov[1].iov_len = payload_size;
+        iov_cnt = 2;
     }
+
+    pthread_mutex_lock(&g_master_tx_mutex);
+    if (g_master_bridge_fd == master_fd && g_master_bridge_fd >= 0) {
+        ssize_t ignored = writev(g_master_bridge_fd, iov, iov_cnt);
+        (void)ignored;
+    }
+    pthread_mutex_unlock(&g_master_tx_mutex);
 }
 
-void broker_subsystems_handle_disconnect(ClientContext *ctx) {
-    for (int i = 0; i < g_subsystem_count; i++) {
-        if (g_subsystems[i]->handle_disconnect) {
-            g_subsystems[i]->handle_disconnect(ctx);
+int broker_send_ctrl_event(uint32_t msg_type, int32_t status, const void *payload, uint32_t payload_size) {
+    IpcCtrlHeader evt = {
+        .msg_type     = msg_type,
+        .flags        = CTRL_FLAG_EVENT,
+        .req_id       = 0,
+        .status       = status,
+        .payload_size = payload_size
+    };
+
+    struct iovec iov[2];
+    iov[0].iov_base = &evt;
+    iov[0].iov_len = sizeof(evt);
+    int iov_cnt = 1;
+    if (payload && payload_size > 0) {
+        iov[1].iov_base = (void *)payload;
+        iov[1].iov_len = payload_size;
+        iov_cnt = 2;
+    }
+
+    int rc = -ENODEV;
+    pthread_mutex_lock(&g_master_tx_mutex);
+    if (g_master_bridge_fd >= 0) {
+        if (writev(g_master_bridge_fd, iov, iov_cnt) > 0) {
+            rc = 0;
+        } else {
+            rc = -EIO;
         }
     }
+    pthread_mutex_unlock(&g_master_tx_mutex);
+    return rc;
 }
 
 void broker_trigger_wake(void) {
@@ -141,140 +184,319 @@ void broker_trigger_wake(void) {
     }
 }
 
-int broker_ensure_bridge(void) {
-    pthread_mutex_lock(&g_bridge_tx_mutex);
-    if (g_bridge_fd >= 0) {
-        pthread_mutex_unlock(&g_bridge_tx_mutex);
-        return 0;
-    }
-
-    printf("[Broker] Bridge connection offline. Requesting on-demand APK wake...\n");
-    broker_trigger_wake();
-
+int broker_ensure_bridge(VirtualNodeEntry *node) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 4; // 4-second timeout for Android to start service
+    ts.tv_sec += 4; // 4-second shared deadline for service wake and provider registration
 
-    while (g_bridge_fd == -1) {
-        int rc = pthread_cond_timedwait(&g_bridge_cond, &g_bridge_tx_mutex, &ts);
-        if (rc != 0 && g_bridge_fd == -1) {
-            printf("[Broker] APK wake timeout after 4s.\n");
-            pthread_mutex_unlock(&g_bridge_tx_mutex);
+    pthread_mutex_lock(&g_master_tx_mutex);
+    if (g_master_bridge_fd < 0) {
+        printf("[Broker] Master bridge connection offline. Requesting on-demand APK wake...\n");
+        broker_trigger_wake();
+
+        while (g_master_bridge_fd == -1) {
+            int rc = pthread_cond_timedwait(&g_master_cond, &g_master_tx_mutex, &ts);
+            if (rc != 0 && g_master_bridge_fd == -1) {
+                printf("[Broker] APK wake timeout after 4s.\n");
+                pthread_mutex_unlock(&g_master_tx_mutex);
+                return -1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_master_tx_mutex);
+
+    if (node) {
+        if (broker_registry_wait_for_node_provider(node, &ts) < 0) {
+            printf("[Broker] Provider for node (%u:%d) did not register within timeout.\n",
+                   node->subsystem_id, node->node_index);
             return -1;
         }
     }
-
-    pthread_mutex_unlock(&g_bridge_tx_mutex);
     return 0;
 }
 
-void* router_thread_func(void* arg) {
-    int bridge_fd = (int)(intptr_t)arg;
+static void* provider_router_thread_func(void* arg) {
+    ProviderContext *provider = (ProviderContext *)arg;
+    int stream_fd = provider->stream_fd;
+    uint32_t provider_id = provider->provider_id;
+    uint32_t subsystem_id = provider->subsystem_id;
 
     while (1) {
         IpcInboundHeader hdr;
-        struct msghdr msg = {0};
-        struct iovec iov[1] = {{ &hdr, sizeof(IpcInboundHeader) }};
-        msg.msg_iov = iov; msg.msg_iovlen = 1;
+        int fds[32];
+        int fd_count = 0;
 
-        char cmsg_buf[CMSG_SPACE(32 * sizeof(int))] = {0};
-        msg.msg_control = cmsg_buf; msg.msg_controllen = sizeof(cmsg_buf);
+        if (recv_header_with_fds(stream_fd, &hdr, sizeof(hdr), fds, 32, &fd_count) <= 0) {
+            break;
+        }
 
-        if (recvmsg(bridge_fd, &msg, MSG_WAITALL) <= 0) goto bridge_died;
-
-        int fds[32]; int fd_count = 0;
-        struct cmsghdr *cmsg;
-        for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-                fd_count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-                memcpy(fds, CMSG_DATA(cmsg), fd_count * sizeof(int));
-                break;
+        if (hdr.payload_size > MAX_PAYLOAD) {
+            for (int i = 0; i < fd_count; i++) {
+                if (fds[i] >= 0) close(fds[i]);
             }
+            break;
         }
 
         char temp_payload[MAX_PAYLOAD];
         if (hdr.payload_size > 0) {
-            int remaining = hdr.payload_size;
-            int offset = 0;
-            while (remaining > 0) {
-                int r = read(bridge_fd, temp_payload + offset, remaining);
-                if (r <= 0) {
-                    for (int i = 0; i < fd_count; i++) close(fds[i]);
-                    goto bridge_died;
+            if (read_exact_fd(stream_fd, temp_payload, hdr.payload_size) <= 0) {
+                for (int i = 0; i < fd_count; i++) {
+                    if (fds[i] >= 0) close(fds[i]);
                 }
-                remaining -= r; offset += r;
+                break;
             }
         }
 
         pthread_mutex_lock(&g_clients_mutex);
         ClientContext *ctx = NULL;
         for (ClientContext *cur = g_clients_head; cur != NULL; cur = cur->next) {
-            if (cur->client_fd == (int)hdr.client_fd) {
+            pthread_mutex_lock(&cur->lock);
+            if (cur->client_fd == (int)hdr.client_fd && cur->provider == provider) {
                 ctx = cur;
                 break;
             }
+            pthread_mutex_unlock(&cur->lock);
         }
 
         if (ctx) {
-            pthread_mutex_lock(&ctx->lock);
-            ctx->resp_status = hdr.ipc_status;
-            ctx->resp_size = hdr.payload_size;
-            if (hdr.payload_size > 0) memcpy(ctx->resp_payload, temp_payload, hdr.payload_size);
-            if (fd_count > 0) {
-                memcpy(ctx->received_fds, fds, fd_count * sizeof(int));
-                ctx->fd_count = fd_count;
-                ctx->fd_send_index = 0;
+            if (ctx->waiting_reply) {
+                ctx->resp_status = hdr.ipc_status;
+                ctx->resp_size = hdr.payload_size;
+                if (hdr.payload_size > 0) {
+                    memcpy(ctx->resp_payload, temp_payload, hdr.payload_size);
+                }
+                if (fd_count > 0) {
+                    for (int i = ctx->fd_send_index; i < ctx->fd_count; i++) {
+                        if (ctx->received_fds[i] >= 0) {
+                            close(ctx->received_fds[i]);
+                            ctx->received_fds[i] = -1;
+                        }
+                    }
+                    memcpy(ctx->received_fds, fds, (size_t)fd_count * sizeof(int));
+                    ctx->fd_count = fd_count;
+                    ctx->fd_send_index = 0;
+                }
+                ctx->response_ready = 1;
+                pthread_cond_signal(&ctx->cond);
+            } else {
+                for (int i = 0; i < fd_count; i++) {
+                    if (fds[i] >= 0) close(fds[i]);
+                }
             }
-            ctx->response_ready = 1;
-            pthread_cond_signal(&ctx->cond);
             pthread_mutex_unlock(&ctx->lock);
         } else {
-            for (int i = 0; i < fd_count; i++) close(fds[i]);
+            for (int i = 0; i < fd_count; i++) {
+                if (fds[i] >= 0) close(fds[i]);
+            }
         }
         pthread_mutex_unlock(&g_clients_mutex);
     }
 
-bridge_died:
-    printf("[Broker] Bridge connection lost!\n");
+    if (provider->active) {
+        printf("[Broker] Provider %u (subsystem %u) stream lost. Triggering reset.\n",
+               provider_id, subsystem_id);
+        IpcProviderDesc reset_desc;
+        memset(&reset_desc, 0, sizeof(reset_desc));
+        reset_desc.subsystem_id = subsystem_id;
+        reset_desc.provider_id = provider_id;
+        snprintf(reset_desc.name, sizeof(reset_desc.name), "%s", provider->name);
 
-    pthread_mutex_lock(&g_bridge_tx_mutex);
+        broker_registry_unregister_provider(provider_id);
+        broker_send_ctrl_event(CTRL_RESET_PROVIDER, -EIO, &reset_desc, sizeof(reset_desc));
+    }
+
+    broker_registry_release_provider(provider);
+    return NULL;
+}
+
+static void* master_ctrl_thread_func(void* arg) {
+    int master_fd = (int)(intptr_t)arg;
+
+    while (1) {
+        IpcCtrlHeader hdr;
+        int fds[8];
+        int fd_count = 0;
+
+        if (recv_header_with_fds(master_fd, &hdr, sizeof(hdr), fds, 8, &fd_count) <= 0) {
+            goto master_died;
+        }
+
+        if (hdr.payload_size > MAX_PAYLOAD) {
+            for (int i = 0; i < fd_count; i++) {
+                if (fds[i] >= 0) close(fds[i]);
+            }
+            goto master_died;
+        }
+
+        char ctrl_payload[MAX_PAYLOAD];
+        if (hdr.payload_size > 0) {
+            if (read_exact_fd(master_fd, ctrl_payload, hdr.payload_size) <= 0) {
+                for (int i = 0; i < fd_count; i++) {
+                    if (fds[i] >= 0) close(fds[i]);
+                }
+                goto master_died;
+            }
+        }
+
+        if (hdr.msg_type == CTRL_REGISTER_PROVIDER) {
+            int stream_fd = (fd_count >= 1) ? fds[0] : -1;
+            for (int i = 1; i < fd_count; i++) {
+                if (fds[i] >= 0) close(fds[i]);
+            }
+
+            if (hdr.payload_size < sizeof(IpcProviderDesc) || stream_fd < 0) {
+                if (stream_fd >= 0) close(stream_fd);
+                if (hdr.flags & CTRL_FLAG_REQUEST) {
+                    send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, -EINVAL, NULL, 0);
+                }
+                continue;
+            }
+
+            IpcProviderDesc desc;
+            memcpy(&desc, ctrl_payload, sizeof(desc));
+            desc.name[sizeof(desc.name) - 1] = '\0';
+
+            ProviderContext *provider = broker_registry_register_provider(
+                desc.subsystem_id, desc.provider_id, desc.name, stream_fd);
+            if (!provider) {
+                close(stream_fd);
+                if (hdr.flags & CTRL_FLAG_REQUEST) {
+                    send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, -ENOSPC, NULL, 0);
+                }
+                continue;
+            }
+
+            pthread_t prov_tid;
+            if (pthread_create(&prov_tid, NULL, provider_router_thread_func, provider) != 0) {
+                broker_registry_unregister_provider(desc.provider_id);
+                broker_registry_release_provider(provider);
+                if (hdr.flags & CTRL_FLAG_REQUEST) {
+                    send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, -ENOMEM, NULL, 0);
+                }
+                continue;
+            }
+            pthread_detach(prov_tid);
+
+            printf("[Broker] Registered provider %u ('%s') for subsystem %u.\n",
+                   desc.provider_id, desc.name, desc.subsystem_id);
+            if (hdr.flags & CTRL_FLAG_REQUEST) {
+                send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, 0, &desc, sizeof(desc));
+            }
+        } else if (hdr.msg_type == CTRL_UNREGISTER_PROVIDER) {
+            for (int i = 0; i < fd_count; i++) {
+                if (fds[i] >= 0) close(fds[i]);
+            }
+
+            if (hdr.payload_size < sizeof(IpcProviderDesc)) {
+                if (hdr.flags & CTRL_FLAG_REQUEST) {
+                    send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, -EINVAL, NULL, 0);
+                }
+                continue;
+            }
+
+            IpcProviderDesc desc;
+            memcpy(&desc, ctrl_payload, sizeof(desc));
+            broker_registry_unregister_provider(desc.provider_id);
+
+            if (hdr.flags & CTRL_FLAG_REQUEST) {
+                send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, 0, NULL, 0);
+            }
+        } else if (hdr.msg_type == CTRL_REGISTER_NODE) {
+            for (int i = 0; i < fd_count; i++) {
+                if (fds[i] >= 0) close(fds[i]);
+            }
+
+            if (hdr.payload_size < sizeof(IpcNodeDesc)) {
+                if (hdr.flags & CTRL_FLAG_REQUEST) {
+                    send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, -EINVAL, NULL, 0);
+                }
+                continue;
+            }
+
+            IpcNodeDesc desc;
+            memcpy(&desc, ctrl_payload, sizeof(desc));
+            desc.name[sizeof(desc.name) - 1] = '\0';
+            desc.bus_info[sizeof(desc.bus_info) - 1] = '\0';
+
+            if (hdr.payload_size < sizeof(IpcNodeDesc) + desc.meta_size) {
+                if (hdr.flags & CTRL_FLAG_REQUEST) {
+                    send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, -EINVAL, NULL, 0);
+                }
+                continue;
+            }
+
+            const void *meta = (desc.meta_size > 0) ? (ctrl_payload + sizeof(IpcNodeDesc)) : NULL;
+            int assigned_idx = -1;
+            int rc = broker_registry_register_node(&desc, meta, desc.meta_size, &assigned_idx);
+
+            IpcNodeDesc reply_desc = desc;
+            reply_desc.assigned_node_index = assigned_idx;
+            reply_desc.meta_size = 0;
+
+            if (rc == 0) {
+                printf("[Broker] Materialized node %d ('%s') for subsystem %u (provider %u).\n",
+                       assigned_idx, desc.name, desc.subsystem_id, desc.provider_id);
+            }
+            if (hdr.flags & CTRL_FLAG_REQUEST) {
+                send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, rc,
+                                       &reply_desc, sizeof(reply_desc));
+            }
+        } else if (hdr.msg_type == CTRL_UNREGISTER_NODE) {
+            for (int i = 0; i < fd_count; i++) {
+                if (fds[i] >= 0) close(fds[i]);
+            }
+
+            if (hdr.payload_size < sizeof(IpcNodeDesc)) {
+                if (hdr.flags & CTRL_FLAG_REQUEST) {
+                    send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, -EINVAL, NULL, 0);
+                }
+                continue;
+            }
+
+            IpcNodeDesc desc;
+            memcpy(&desc, ctrl_payload, sizeof(desc));
+            int rc = broker_registry_unregister_node(desc.subsystem_id, desc.assigned_node_index);
+
+            if (hdr.flags & CTRL_FLAG_REQUEST) {
+                send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, rc, NULL, 0);
+            }
+        } else {
+            for (int i = 0; i < fd_count; i++) {
+                if (fds[i] >= 0) close(fds[i]);
+            }
+            if (hdr.flags & CTRL_FLAG_REQUEST) {
+                send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, -ENOSYS, NULL, 0);
+            }
+        }
+    }
+
+master_died:
+    printf("[Broker] Master bridge connection lost!\n");
+
+    pthread_mutex_lock(&g_master_tx_mutex);
     /* Bail out if nativeGetUds() already reconnected and superseded this instance */
-    if (g_bridge_fd != bridge_fd) {
-        pthread_mutex_unlock(&g_bridge_tx_mutex);
+    if (g_master_bridge_fd != master_fd) {
+        pthread_mutex_unlock(&g_master_tx_mutex);
         return NULL;
     }
-    close(g_bridge_fd);
-    g_bridge_fd = -1;
-    pthread_mutex_unlock(&g_bridge_tx_mutex);
+    close(g_master_bridge_fd);
+    g_master_bridge_fd = -1;
+    pthread_mutex_unlock(&g_master_tx_mutex);
 
-    pthread_mutex_lock(&g_clients_mutex);
-    for (ClientContext *cur = g_clients_head; cur != NULL; cur = cur->next) {
-        pthread_mutex_lock(&cur->lock);
-        cur->fatal_error = 1;
-        cur->response_ready = 1;
-        pthread_cond_signal(&cur->cond);
-        pthread_mutex_unlock(&cur->lock);
-    }
-    pthread_mutex_unlock(&g_clients_mutex);
+    broker_registry_on_master_disconnect();
     return NULL;
 }
 
 static void daemon_signal_handler(int sig) {
+    (void)sig;
     const char* base_dir = vsouchi_get_vdev_path();
 
-    if (g_bridge_fd >= 0) {
-        IpcOutboundHeader hdr = { .client_fd = 0, .cmd = CMD_DISCONNECT };
-        write(g_bridge_fd, &hdr, sizeof(hdr));
-        close(g_bridge_fd);
-        g_bridge_fd = -1;
+    if (g_master_bridge_fd >= 0) {
+        close(g_master_bridge_fd);
+        g_master_bridge_fd = -1;
     }
 
-    if (g_server_fd >= 0) {
-        close(g_server_fd);
-        g_server_fd = -1;
-    }
-
-    broker_subsystems_cleanup_nodes(base_dir);
+    broker_registry_teardown_all();
 
     char path[VSOUCHI_PATH_MAX];
     snprintf(path, sizeof(path), "%s/vsouchi.pid", base_dir);
@@ -290,27 +512,36 @@ static void daemon_signal_handler(int sig) {
 }
 
 JNIEXPORT jint JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_nativeGetUds(JNIEnv *env, jclass clazz) {
-    pthread_mutex_lock(&g_bridge_tx_mutex);
-    if (g_bridge_fd >= 0) {
-        close(g_bridge_fd);
-        g_bridge_fd = -1;
+    (void)env;
+    (void)clazz;
+
+    pthread_mutex_lock(&g_master_tx_mutex);
+    if (g_master_bridge_fd >= 0) {
+        close(g_master_bridge_fd);
+        g_master_bridge_fd = -1;
     }
 
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
-        pthread_mutex_unlock(&g_bridge_tx_mutex);
+        pthread_mutex_unlock(&g_master_tx_mutex);
         return -1;
     }
-    g_bridge_fd = sv[0];
+    g_master_bridge_fd = sv[0];
 
-    pthread_t router_tid;
-    pthread_create(&router_tid, NULL, router_thread_func, (void*)(intptr_t)sv[0]);
-    pthread_detach(router_tid);
+    pthread_t master_tid;
+    if (pthread_create(&master_tid, NULL, master_ctrl_thread_func, (void*)(intptr_t)sv[0]) != 0) {
+        close(sv[0]);
+        close(sv[1]);
+        g_master_bridge_fd = -1;
+        pthread_mutex_unlock(&g_master_tx_mutex);
+        return -1;
+    }
+    pthread_detach(master_tid);
 
-    pthread_cond_broadcast(&g_bridge_cond);
-    pthread_mutex_unlock(&g_bridge_tx_mutex);
+    pthread_cond_broadcast(&g_master_cond);
+    pthread_mutex_unlock(&g_master_tx_mutex);
 
-    printf("[Broker] Reconnected to vSouchi Android App (Bridge FD %d)!\n", g_bridge_fd);
+    printf("[Broker] Connected Master Control Plane to vSouchi Android App (FD %d)!\n", g_master_bridge_fd);
     return sv[1];
 }
 
@@ -323,6 +554,73 @@ static int get_max_clients_limit(void) {
         return limit;
     }
     return 512;
+}
+
+static void accept_on_listener(VirtualNodeEntry *node, int max_clients) {
+    if (!node) return;
+
+    while (node->active && node->listen_fd >= 0) {
+        int new_fd = accept(node->listen_fd, NULL, NULL);
+        if (new_fd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        pthread_mutex_lock(&g_clients_mutex);
+        ClientContext *ctx = NULL;
+        if (g_active_clients < max_clients) {
+            ctx = (ClientContext *)calloc(1, sizeof(ClientContext));
+            if (ctx) {
+                ctx->client_fd = new_fd;
+                ctx->subsystem_id = SUBSYSTEM_ID_NONE;
+                ctx->node_index = -1;
+                ctx->node = NULL;
+                ctx->provider = NULL;
+                ctx->waiting_reply = 0;
+                ctx->response_ready = 0;
+                ctx->fatal_error = 0;
+                ctx->fd_count = 0;
+                ctx->fd_send_index = 0;
+
+                pthread_mutex_init(&ctx->lock, NULL);
+                pthread_cond_init(&ctx->cond, NULL);
+
+                ctx->prev = NULL;
+                ctx->next = g_clients_head;
+                if (g_clients_head) {
+                    g_clients_head->prev = ctx;
+                }
+                g_clients_head = ctx;
+                g_active_clients++;
+            }
+        }
+        pthread_mutex_unlock(&g_clients_mutex);
+
+        if (ctx) {
+            printf("[Broker] Shim connected (FD %d).\n", new_fd);
+            fflush(stdout);
+            pthread_t clerk_tid;
+            if (pthread_create(&clerk_tid, NULL, clerk_thread_func, ctx) == 0) {
+                pthread_detach(clerk_tid);
+            } else {
+                pthread_mutex_lock(&g_clients_mutex);
+                if (ctx->prev) ctx->prev->next = ctx->next;
+                else g_clients_head = ctx->next;
+                if (ctx->next) ctx->next->prev = ctx->prev;
+                g_active_clients--;
+                pthread_mutex_unlock(&g_clients_mutex);
+
+                pthread_mutex_destroy(&ctx->lock);
+                pthread_cond_destroy(&ctx->cond);
+                free(ctx);
+                close(new_fd);
+            }
+        } else {
+            printf("[Broker] Max clients (%d) reached. Rejecting connection.\n", max_clients);
+            fflush(stdout);
+            close(new_fd);
+        }
+    }
 }
 
 JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNIEnv *env, jclass clazz) {
@@ -356,89 +654,44 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
     setvbuf(stdout, NULL, _IOLBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
-    broker_subsystems_init_nodes(base_dir);
+    broker_registry_init(base_dir);
 
-    char sock_path[VSOUCHI_PATH_MAX];
-    if (broker_subsystems_get_socket_path(base_dir, sock_path, sizeof(sock_path)) < 0) {
-        _exit(1);
-    }
-    unlink(sock_path);
-
-    int server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    g_server_fd = server_fd;
-
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
-
-    bind(server_fd, (struct sockaddr*)&addr, sizeof(addr));
-    listen(server_fd, 10);
-
-    printf("[vSouchi] Daemon started (PID %d)\n", getpid());
-    printf("[vSouchi] Virtual Node: %s\n", sock_path);
+    printf("[vSouchi] Daemon started (PID %d). Waiting passively for Bridge registration...\n", getpid());
     fflush(stdout);
 
-    broker_subsystems_init_watchdog();
     int max_clients = get_max_clients_limit();
+    struct pollfd pfds[MAX_BROKER_NODES + 1];
+    VirtualNodeEntry *retained_nodes[MAX_BROKER_NODES];
 
     while (1) {
-        int new_fd = accept(server_fd, NULL, NULL);
-        if (new_fd >= 0) {
-            pthread_mutex_lock(&g_clients_mutex);
-            ClientContext *ctx = NULL;
-            if (g_active_clients < max_clients) {
-                ctx = (ClientContext *)calloc(1, sizeof(ClientContext));
-                if (ctx) {
-                    ctx->client_fd = new_fd;
-                    ctx->video_index = -1;
-                    ctx->response_ready = 0;
-                    ctx->fatal_error = 0;
-                    ctx->fd_count = 0;
-                    ctx->fd_send_index = 0;
+        int wake_fd = broker_registry_get_wake_fd();
+        pfds[0].fd = wake_fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
 
-                    pthread_mutex_init(&ctx->lock, NULL);
-                    pthread_cond_init(&ctx->cond, NULL);
+        int listener_count = broker_registry_collect_listeners(&pfds[1], retained_nodes, MAX_BROKER_NODES);
+        int total_fds = 1 + listener_count;
 
-                    ctx->prev = NULL;
-                    ctx->next = g_clients_head;
-                    if (g_clients_head) {
-                        g_clients_head->prev = ctx;
-                    }
-                    g_clients_head = ctx;
-                    g_active_clients++;
-                }
+        int prc = poll(pfds, (nfds_t)total_fds, -1);
+        if (prc < 0) {
+            for (int i = 0; i < listener_count; i++) {
+                broker_registry_release_node(retained_nodes[i]);
             }
-            pthread_mutex_unlock(&g_clients_mutex);
+            if (errno == EINTR) continue;
+            break;
+        }
 
-            if (ctx) {
-                printf("[Broker] Shim connected (FD %d).\n", new_fd);
-                fflush(stdout);
-                pthread_t clerk_tid;
-                if (pthread_create(&clerk_tid, NULL, clerk_thread_func, ctx) == 0) {
-                    pthread_detach(clerk_tid);
-                } else {
-                    pthread_mutex_lock(&g_clients_mutex);
-                    if (ctx->prev) ctx->prev->next = ctx->next;
-                    else g_clients_head = ctx->next;
-                    if (ctx->next) ctx->next->prev = ctx->prev;
-                    g_active_clients--;
-                    pthread_mutex_unlock(&g_clients_mutex);
+        if (pfds[0].revents & POLLIN) {
+            broker_registry_drain_wake_fd();
+        }
 
-                    pthread_mutex_destroy(&ctx->lock);
-                    pthread_cond_destroy(&ctx->cond);
-                    free(ctx);
-                    close(new_fd);
-                }
-            } else {
-                printf("[Broker] Max clients (%d) reached. Rejecting connection.\n", max_clients);
-                fflush(stdout);
-                close(new_fd);
+        for (int i = 0; i < listener_count; i++) {
+            if (pfds[i + 1].revents & POLLIN) {
+                accept_on_listener(retained_nodes[i], max_clients);
             }
+            broker_registry_release_node(retained_nodes[i]);
         }
     }
 
-    close(server_fd);
-    g_server_fd = -1;
-    broker_subsystems_cleanup_nodes(base_dir);
+    broker_registry_teardown_all();
 }

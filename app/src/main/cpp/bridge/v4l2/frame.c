@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
-// Isolates NDK Hardware Buffer extraction and libyuv pixel translation.
+// Per-node NDK Hardware Buffer extraction and libyuv pixel translation.
 #define _GNU_SOURCE
 #include <jni.h>
 #include <string.h>
@@ -21,13 +21,6 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "vSouchi:BridgeFrame", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "vSouchi:BridgeFrame", __VA_ARGS__)
 
-extern uint32_t g_frame_sequence;
-extern int g_sensor_hflip;
-extern int g_sensor_vflip;
-static AImageReader* g_ndk_reader = NULL;
-static uint8_t* g_temp_i420_buffer = NULL;
-static uint32_t g_temp_i420_size = 0;
-
 static inline void mirror_row_8(const uint8_t* src, uint8_t* dst, int width) {
     for (int i = 0; i < width; i++) {
         dst[i] = src[width - 1 - i];
@@ -44,60 +37,65 @@ static inline void mirror_row_uv(const uint8_t* src, uint8_t* dst, int pair_coun
 }
 
 static void onImageAvailableCallback(void* context, AImageReader* reader) {
+    V4l2NodeContext *node = (V4l2NodeContext *)context;
     AImage* image = NULL;
     media_status_t status = AImageReader_acquireLatestImage(reader, &image);
     if (status != AMEDIA_OK || image == NULL) return;
 
-    /* Extract hardware start-of-exposure timestamp and increment monotonic sequence */
+    if (!node || !node->in_use) {
+        AImage_delete(image);
+        return;
+    }
+
     int64_t raw_ts = 0;
     AImage_getTimestamp(image, &raw_ts);
     uint64_t ts_ns = (raw_ts > 0) ? (uint64_t)raw_ts : 0;
-    uint32_t seq = __atomic_fetch_add(&g_frame_sequence, 1, __ATOMIC_RELAXED);
+    uint32_t seq = __atomic_fetch_add(&node->frame_sequence, 1, __ATOMIC_RELAXED);
 
-    int index = v4l2_get_queued_index();
+    int index = v4l2_get_queued_index(node);
     if (index == -1) {
         AImage_delete(image);
         return;
     }
-    if (!v4l2_is_buffer_ready_for_write(index)) {
-        v4l2_abort_write(index);
+    if (!v4l2_is_buffer_ready_for_write(node, index)) {
+        v4l2_abort_write(node, index);
         AImage_delete(image);
         return;
     }
 
-    uint8_t* payload = (uint8_t*)v4l2_get_buffer_ptr(index);
+    uint8_t* payload = (uint8_t*)v4l2_get_buffer_ptr(node, index);
     if (!payload) {
-        v4l2_abort_write(index);
+        v4l2_abort_write(node, index);
         AImage_delete(image);
         return;
     }
 
     /* Snapshot stream parameters atomically so mid-frame reconfig cannot desync sizes */
-    pthread_mutex_lock(&g_v4l2_mutex);
-    int android_fmt = g_current_android_format;
-    int target_w = (int)g_current_width;
-    int target_h = (int)g_current_height;
-    uint32_t fmt = g_current_format;
-    int rotate = g_current_rotate;
-    int hflip = g_sensor_hflip;
-    int vflip = g_sensor_vflip;
-    pthread_mutex_unlock(&g_v4l2_mutex);
+    pthread_mutex_lock(&node->mutex);
+    int android_fmt = node->current_android_format;
+    int target_w = (int)node->current_width;
+    int target_h = (int)node->current_height;
+    uint32_t fmt = node->current_format;
+    int rotate = node->current_rotate;
+    int hflip = node->current_hflip;
+    int vflip = node->current_vflip;
+    pthread_mutex_unlock(&node->mutex);
 
     int is_rotated = (rotate == 90 || rotate == 270);
-    uint32_t max_capacity = v4l2_get_buffer_size(index);
+    uint32_t max_capacity = v4l2_get_buffer_size(node, index);
 
     if (android_fmt == 256 || android_fmt == 32 || android_fmt == 37 || android_fmt == 1212500294) {
         uint8_t* data = NULL;
         int data_length = 0;
         if (AImage_getPlaneData(image, 0, &data, &data_length) != AMEDIA_OK || !data || data_length <= 0) {
-            v4l2_abort_write(index);
+            v4l2_abort_write(node, index);
             AImage_delete(image);
             return;
         }
 
         uint32_t copy_sz = ((uint32_t)data_length < max_capacity) ? (uint32_t)data_length : max_capacity;
         memcpy(payload, data, copy_sz);
-        v4l2_set_buffer_bytesused(index, copy_sz);
+        v4l2_set_buffer_bytesused(node, index, copy_sz);
 
     } else {
         int32_t width = 0, height = 0;
@@ -105,7 +103,7 @@ static void onImageAvailableCallback(void* context, AImageReader* reader) {
         AImage_getHeight(image, &height);
 
         if (target_w <= 0 || target_h <= 0) {
-            v4l2_abort_write(index);
+            v4l2_abort_write(node, index);
             AImage_delete(image);
             return;
         }
@@ -117,7 +115,7 @@ static void onImageAvailableCallback(void* context, AImageReader* reader) {
                 : (uint32_t)((target_w * target_h * 3) / 2);
 
         if (width != expected_w || height != expected_h || max_capacity < req_out_sz) {
-            v4l2_abort_write(index);
+            v4l2_abort_write(node, index);
             AImage_delete(image);
             return;
         }
@@ -128,7 +126,7 @@ static void onImageAvailableCallback(void* context, AImageReader* reader) {
             AImage_getPlaneData(image, 1, &u_data, &u_len) != AMEDIA_OK ||
             AImage_getPlaneData(image, 2, &v_data, &v_len) != AMEDIA_OK ||
             !y_data || !u_data || !v_data) {
-            v4l2_abort_write(index);
+            v4l2_abort_write(node, index);
             AImage_delete(image);
             return;
         }
@@ -169,7 +167,7 @@ static void onImageAvailableCallback(void* context, AImageReader* reader) {
                     if (eff_hflip) {
                         mirror_row_8(src_line, dst_line, width);
                     } else {
-                        memcpy(dst_line, src_line, width);
+                        memcpy(dst_line, src_line, (size_t)width);
                     }
                 }
 
@@ -183,13 +181,13 @@ static void onImageAvailableCallback(void* context, AImageReader* reader) {
                     if (eff_hflip) {
                         mirror_row_uv(src_line, dst_line, width / 2);
                     } else {
-                        memcpy(dst_line, src_line, width);
+                        memcpy(dst_line, src_line, (size_t)width);
                     }
                 }
             }
-            v4l2_set_buffer_bytesused(index, total_sz);
+            v4l2_set_buffer_bytesused(node, index, total_sz);
         } else {
-            uint32_t base_size = (width * height * 3) / 2;
+            uint32_t base_size = (uint32_t)((width * height * 3) / 2);
             uint32_t num_buffers = 1;
             if (is_rotated) {
                 num_buffers = (hflip || vflip) ? 3 : 2;
@@ -198,19 +196,19 @@ static void onImageAvailableCallback(void* context, AImageReader* reader) {
             }
             uint32_t req_size = base_size * num_buffers;
 
-            if (g_temp_i420_size < req_size) {
+            if (node->temp_i420_size < req_size) {
                 uint8_t* new_buf = (uint8_t*)malloc(req_size);
                 if (!new_buf) {
-                    v4l2_abort_write(index);
+                    v4l2_abort_write(node, index);
                     AImage_delete(image);
                     return;
                 }
-                free(g_temp_i420_buffer);
-                g_temp_i420_buffer = new_buf;
-                g_temp_i420_size = req_size;
+                free(node->temp_i420_buffer);
+                node->temp_i420_buffer = new_buf;
+                node->temp_i420_size = req_size;
             }
 
-            uint8_t* temp_y = g_temp_i420_buffer;
+            uint8_t* temp_y = node->temp_i420_buffer;
             uint8_t* temp_u = temp_y + (width * height);
             uint8_t* temp_v = temp_u + ((width * height) / 4);
 
@@ -228,7 +226,7 @@ static void onImageAvailableCallback(void* context, AImageReader* reader) {
             uint8_t *src_y = temp_y, *src_u = temp_u, *src_v = temp_v;
 
             if (is_rotated) {
-                uint8_t* rot_y = g_temp_i420_buffer + base_size;
+                uint8_t* rot_y = node->temp_i420_buffer + base_size;
                 uint8_t* rot_u = rot_y + (target_w * target_h);
                 uint8_t* rot_v = rot_u + ((target_w * target_h) / 4);
 
@@ -247,7 +245,7 @@ static void onImageAvailableCallback(void* context, AImageReader* reader) {
                 src_v = rot_v;
 
                 if (hflip || vflip) {
-                    uint8_t* flip_y = g_temp_i420_buffer + (base_size * 2);
+                    uint8_t* flip_y = node->temp_i420_buffer + (base_size * 2);
                     uint8_t* flip_u = flip_y + (target_w * target_h);
                     uint8_t* flip_v = flip_u + ((target_w * target_h) / 4);
 
@@ -276,7 +274,7 @@ static void onImageAvailableCallback(void* context, AImageReader* reader) {
                     src_v = flip_v;
                 }
             } else if (eff_hflip || eff_vflip) {
-                uint8_t* flip_y = g_temp_i420_buffer + base_size;
+                uint8_t* flip_y = node->temp_i420_buffer + base_size;
                 uint8_t* flip_u = flip_y + (target_w * target_h);
                 uint8_t* flip_v = flip_u + ((target_w * target_h) / 4);
 
@@ -310,19 +308,19 @@ static void onImageAvailableCallback(void* context, AImageReader* reader) {
             if (fmt == v4l2_fourcc('Y', 'U', 'Y', 'V')) {
                 I420ToYUY2(src_y, target_w, src_u, target_w / 2, src_v, target_w / 2,
                            payload, target_w * 2, target_w, target_h);
-                v4l2_set_buffer_bytesused(index, target_w * target_h * 2);
+                v4l2_set_buffer_bytesused(node, index, (uint32_t)(target_w * target_h * 2));
             }
             else if (fmt == v4l2_fourcc('N', 'V', '1', '2')) {
                 I420ToNV12(src_y, target_w, src_u, target_w / 2, src_v, target_w / 2,
                            payload, target_w, payload + (target_w * target_h), target_w,
                            target_w, target_h);
-                v4l2_set_buffer_bytesused(index, (target_w * target_h * 3) / 2);
+                v4l2_set_buffer_bytesused(node, index, (uint32_t)((target_w * target_h * 3) / 2));
             }
             else if (fmt == v4l2_fourcc('N', 'V', '2', '1')) {
                 I420ToNV21(src_y, target_w, src_u, target_w / 2, src_v, target_w / 2,
                            payload, target_w, payload + (target_w * target_h), target_w,
                            target_w, target_h);
-                v4l2_set_buffer_bytesused(index, (target_w * target_h * 3) / 2);
+                v4l2_set_buffer_bytesused(node, index, (uint32_t)((target_w * target_h * 3) / 2));
             }
             else if (fmt == v4l2_fourcc('Y', 'U', '1', '2') || fmt == v4l2_fourcc('Y', 'V', '1', '2')) {
                 uint8_t* out_y = payload;
@@ -336,10 +334,10 @@ static void onImageAvailableCallback(void* context, AImageReader* reader) {
                 I420Copy(src_y, target_w, src_u, target_w / 2, src_v, target_w / 2,
                          out_y, target_w, out_u, target_w / 2, out_v, target_w / 2,
                          target_w, target_h);
-                v4l2_set_buffer_bytesused(index, (target_w * target_h * 3) / 2);
+                v4l2_set_buffer_bytesused(node, index, (uint32_t)((target_w * target_h * 3) / 2));
             }
             else {
-                v4l2_abort_write(index);
+                v4l2_abort_write(node, index);
                 AImage_delete(image);
                 return;
             }
@@ -347,50 +345,68 @@ static void onImageAvailableCallback(void* context, AImageReader* reader) {
     }
 
     AImage_delete(image);
-    v4l2_set_buffer_meta(index, seq, ts_ns);
-    v4l2_push_filled_buffer(index);
+    v4l2_set_buffer_meta(node, index, seq, ts_ns);
+    v4l2_push_filled_buffer(node, index);
 }
 
-JNIEXPORT jobject JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_V4l2Bridge_nativeCreateImageReader(JNIEnv *env, jobject thiz, jint width, jint height, jint format, jint max_images) {
-    if (g_ndk_reader != NULL) {
-        AImageReader_delete(g_ndk_reader);
-        g_ndk_reader = NULL;
+JNIEXPORT jobject JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_V4l2Bridge_nativeCreateImageReader(
+        JNIEnv *env, jobject thiz, jint node_index, jint width, jint height, jint format, jint max_images) {
+    (void)thiz;
+    V4l2NodeContext *node = v4l2_find_node_by_index((int)node_index);
+    if (!node) {
+        LOGE("nativeCreateImageReader: Unknown node_index %d", (int)node_index);
+        return NULL;
+    }
+
+    pthread_mutex_lock(&node->reader_mutex);
+    if (node->ndk_reader != NULL) {
+        AImageReader_delete(node->ndk_reader);
+        node->ndk_reader = NULL;
     }
 
     // AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN ensures the GPU allocator avoids tiled formats
     // so we can read the memory linearly without costly format conversions on the CPU.
     uint64_t usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
-
-    media_status_t status = AImageReader_newWithUsage(width, height, format, usage, max_images, &g_ndk_reader);
-    if (status != AMEDIA_OK || g_ndk_reader == NULL) {
-        LOGE("AImageReader allocation failed! Status: %d", status);
+    media_status_t status = AImageReader_newWithUsage(width, height, format, usage, max_images, &node->ndk_reader);
+    if (status != AMEDIA_OK || node->ndk_reader == NULL) {
+        pthread_mutex_unlock(&node->reader_mutex);
+        LOGE("AImageReader allocation failed for node %d! Status: %d", (int)node_index, status);
         return NULL;
     }
 
     AImageReader_ImageListener listener;
-    listener.context = NULL;
+    listener.context = node;
     listener.onImageAvailable = onImageAvailableCallback;
-    AImageReader_setImageListener(g_ndk_reader, &listener);
+    AImageReader_setImageListener(node->ndk_reader, &listener);
 
     ANativeWindow* native_window = NULL;
-    AImageReader_getWindow(g_ndk_reader, &native_window);
+    AImageReader_getWindow(node->ndk_reader, &native_window);
+    pthread_mutex_unlock(&node->reader_mutex);
 
     if (native_window == NULL) {
-        LOGE("Failed to get ANativeWindow from AImageReader!");
+        LOGE("Failed to get ANativeWindow from AImageReader for node %d!", (int)node_index);
         return NULL;
     }
 
     return ANativeWindow_toSurface(env, native_window);
 }
 
-JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_V4l2Bridge_nativeDestroyImageReader(JNIEnv *env, jobject thiz) {
-    if (g_ndk_reader != NULL) {
-        AImageReader_delete(g_ndk_reader);
-        g_ndk_reader = NULL;
+JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_V4l2Bridge_nativeDestroyImageReader(
+        JNIEnv *env, jobject thiz, jint node_index) {
+    (void)env;
+    (void)thiz;
+    V4l2NodeContext *node = v4l2_find_node_by_index((int)node_index);
+    if (!node) return;
+
+    pthread_mutex_lock(&node->reader_mutex);
+    if (node->ndk_reader != NULL) {
+        AImageReader_delete(node->ndk_reader);
+        node->ndk_reader = NULL;
     }
-    if (g_temp_i420_buffer != NULL) {
-        free(g_temp_i420_buffer);
-        g_temp_i420_buffer = NULL;
-        g_temp_i420_size = 0;
+    if (node->temp_i420_buffer != NULL) {
+        free(node->temp_i420_buffer);
+        node->temp_i420_buffer = NULL;
+        node->temp_i420_size = 0;
     }
+    pthread_mutex_unlock(&node->reader_mutex);
 }

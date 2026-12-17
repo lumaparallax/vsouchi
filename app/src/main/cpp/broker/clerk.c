@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
-// Generic routing loop for shim clients. Forwards commands to Bridge and returns replies.
+// Provider-scoped routing loop for shim clients. Enforces manager policy and forwards IPC frames.
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -20,7 +20,8 @@ void* clerk_thread_func(void* arg) {
     size_t total_hs = 0;
     char *hs_buf = (char*)&hs;
     while (total_hs < sizeof(IpcHandshakePacket)) {
-        int r = read(client_fd, hs_buf + total_hs, sizeof(IpcHandshakePacket) - total_hs);
+        ssize_t r = read(client_fd, hs_buf + total_hs, sizeof(IpcHandshakePacket) - total_hs);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) {
             printf("[Broker] Handshake read failed from client FD %d.\n", client_fd);
             goto cleanup;
@@ -38,17 +39,24 @@ void* clerk_thread_func(void* arg) {
         printf("[Broker] Protocol version mismatch on FD %d (client 0x%X != broker 0x%X).\n",
                client_fd, hs.version, (uint32_t)VSOUCHI_PROTOCOL_VER);
         int32_t proto_err = -EPROTO;
-        write(client_fd, &proto_err, sizeof(int32_t));
+        ssize_t ignored = write(client_fd, &proto_err, sizeof(int32_t));
+        (void)ignored;
         goto cleanup;
     }
 
-    if (broker_subsystems_validate_index((int)hs.video_index) < 0) {
-        printf("[Broker] Invalid video index %u from client FD %d.\n", hs.video_index, client_fd);
+    VirtualNodeEntry *node = broker_registry_retain_node(hs.subsystem_id, (int)hs.node_index);
+    if (!node) {
+        printf("[Broker] Unknown or inactive node (%u:%u) from client FD %d.\n",
+               hs.subsystem_id, hs.node_index, client_fd);
         int32_t dev_err = -ENODEV;
-        write(client_fd, &dev_err, sizeof(int32_t));
+        ssize_t ignored = write(client_fd, &dev_err, sizeof(int32_t));
+        (void)ignored;
         goto cleanup;
     }
-    ctx->video_index = (int)hs.video_index;
+
+    ctx->subsystem_id = hs.subsystem_id;
+    ctx->node_index = (int)hs.node_index;
+    ctx->node = node;
 
     int32_t ack = 0;
     if (write(client_fd, &ack, sizeof(int32_t)) <= 0) {
@@ -57,8 +65,8 @@ void* clerk_thread_func(void* arg) {
 
     while (1) {
         char buf[MAX_PAYLOAD];
-        int n = read(client_fd, buf, sizeof(buf));
-
+        ssize_t n = read(client_fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             goto cleanup;
         }
@@ -77,49 +85,100 @@ void* clerk_thread_func(void* arg) {
                 char dummy = 'R';
                 struct iovec out_iov[1] = {{ &dummy, 1 }};
                 char out_cmsg_buf[CMSG_SPACE(sizeof(int))] = {0};
-                out_msg.msg_iov = out_iov; out_msg.msg_iovlen = 1;
-                out_msg.msg_control = out_cmsg_buf; out_msg.msg_controllen = sizeof(out_cmsg_buf);
+                out_msg.msg_iov = out_iov;
+                out_msg.msg_iovlen = 1;
+                out_msg.msg_control = out_cmsg_buf;
+                out_msg.msg_controllen = sizeof(out_cmsg_buf);
 
                 struct cmsghdr *out_cmsg = CMSG_FIRSTHDR(&out_msg);
-                out_cmsg->cmsg_level = SOL_SOCKET; out_cmsg->cmsg_type = SCM_RIGHTS;
+                out_cmsg->cmsg_level = SOL_SOCKET;
+                out_cmsg->cmsg_type = SCM_RIGHTS;
                 out_cmsg->cmsg_len = CMSG_LEN(sizeof(int));
                 *((int *)CMSG_DATA(out_cmsg)) = fd_to_send;
 
-                sendmsg(client_fd, &out_msg, 0);
-                close(fd_to_send); // Close local descriptor after passing via SCM_RIGHTS
+                ssize_t ignored = sendmsg(client_fd, &out_msg, 0);
+                (void)ignored;
+                close(fd_to_send);
             }
             continue;
         }
 
-        if (n >= sizeof(uint32_t)) {
+        if ((size_t)n >= sizeof(uint32_t)) {
             uint32_t cmd = *(uint32_t*)buf;
             const void *payload = buf + sizeof(uint32_t);
             size_t payload_len = (size_t)n - sizeof(uint32_t);
 
-            int sub_rc = broker_subsystems_handle_command(ctx, cmd, payload, payload_len);
-            if (sub_rc != 0) {
-                continue;
-            }
-
-            if (broker_ensure_bridge() < 0) {
+            if (!node->active) {
                 int32_t enodev = -ENODEV;
-                write(client_fd, &enodev, sizeof(int32_t));
-                continue;
+                ssize_t ignored = write(client_fd, &enodev, sizeof(int32_t));
+                (void)ignored;
+                break;
             }
 
-            IpcOutboundHeader hdr = { .client_fd = client_fd, .cmd = cmd };
-            pthread_mutex_lock(&g_bridge_tx_mutex);
-            if (g_bridge_fd < 0) {
-                pthread_mutex_unlock(&g_bridge_tx_mutex);
-                int32_t enodev = -19;
-                write(client_fd, &enodev, sizeof(int32_t));
+            if (node->manager && node->manager->handle_command) {
+                int sub_rc = node->manager->handle_command(ctx, node, cmd, payload, payload_len);
+                if (sub_rc != 0) {
+                    continue;
+                }
+            }
+
+            ProviderContext *prov = broker_registry_retain_node_provider(node);
+            if (!prov) {
+                if (broker_ensure_bridge(node) < 0) {
+                    if (node->manager && node->manager->on_bridge_reply) {
+                        node->manager->on_bridge_reply(ctx, node, cmd, payload, payload_len,
+                                                       -ENODEV, NULL, 0);
+                    }
+                    int32_t enodev = -ENODEV;
+                    ssize_t ignored = write(client_fd, &enodev, sizeof(int32_t));
+                    (void)ignored;
+                    continue;
+                }
+                prov = broker_registry_retain_node_provider(node);
+                if (!prov) {
+                    if (node->manager && node->manager->on_bridge_reply) {
+                        node->manager->on_bridge_reply(ctx, node, cmd, payload, payload_len,
+                                                       -ENODEV, NULL, 0);
+                    }
+                    int32_t enodev = -ENODEV;
+                    ssize_t ignored = write(client_fd, &enodev, sizeof(int32_t));
+                    (void)ignored;
+                    continue;
+                }
+            }
+
+            pthread_mutex_lock(&ctx->lock);
+            ctx->provider = prov;
+            ctx->waiting_reply = 1;
+            ctx->response_ready = 0;
+            ctx->fatal_error = 0;
+            pthread_mutex_unlock(&ctx->lock);
+
+            IpcOutboundHeader hdr = {
+                .subsystem_id = ctx->subsystem_id,
+                .node_index   = (uint32_t)ctx->node_index,
+                .client_fd    = (uint32_t)client_fd,
+                .cmd          = cmd,
+                .payload_size = (uint32_t)payload_len
+            };
+
+            if (broker_send_to_provider(prov->provider_id, &hdr, payload, payload_len) < 0) {
+                pthread_mutex_lock(&ctx->lock);
+                ctx->waiting_reply = 0;
+                ctx->provider = NULL;
+                pthread_mutex_unlock(&ctx->lock);
+
+                if (node->manager && node->manager->on_bridge_reply) {
+                    node->manager->on_bridge_reply(ctx, node, cmd, payload, payload_len,
+                                                   -ENODEV, NULL, 0);
+                }
+
+                broker_registry_release_provider(prov);
+                int32_t enodev = -ENODEV;
+                ssize_t ignored = write(client_fd, &enodev, sizeof(int32_t));
+                (void)ignored;
                 continue;
             }
-            struct iovec iov[2];
-            iov[0].iov_base = &hdr; iov[0].iov_len = sizeof(hdr);
-            iov[1].iov_base = (void *)payload; iov[1].iov_len = payload_len;
-            writev(g_bridge_fd, iov, (iov[1].iov_len > 0) ? 2 : 1);
-            pthread_mutex_unlock(&g_bridge_tx_mutex);
 
             pthread_mutex_lock(&ctx->lock);
             struct timespec ts;
@@ -135,36 +194,71 @@ void* clerk_thread_func(void* arg) {
                 }
             }
 
+            ctx->waiting_reply = 0;
+            ctx->provider = NULL;
+
             if (timed_out) {
                 pthread_mutex_unlock(&ctx->lock);
+
+                if (node->manager && node->manager->on_bridge_reply) {
+                    node->manager->on_bridge_reply(ctx, node, cmd, payload, payload_len,
+                                                   -ETIMEDOUT, NULL, 0);
+                }
+
+                IpcProviderDesc reset_desc;
+                memset(&reset_desc, 0, sizeof(reset_desc));
+                reset_desc.subsystem_id = prov->subsystem_id;
+                reset_desc.provider_id = prov->provider_id;
+                snprintf(reset_desc.name, sizeof(reset_desc.name), "%s", prov->name);
+
+                broker_registry_unregister_provider(prov->provider_id);
+                broker_send_ctrl_event(CTRL_RESET_PROVIDER, -ETIMEDOUT, &reset_desc, sizeof(reset_desc));
+                broker_registry_release_provider(prov);
+
                 int32_t etimedout = -ETIMEDOUT;
-                write(client_fd, &etimedout, sizeof(int32_t));
+                ssize_t ignored = write(client_fd, &etimedout, sizeof(int32_t));
+                (void)ignored;
                 continue;
             }
 
             if (ctx->fatal_error) {
                 pthread_mutex_unlock(&ctx->lock);
+                if (node->manager && node->manager->on_bridge_reply) {
+                    node->manager->on_bridge_reply(ctx, node, cmd, payload, payload_len,
+                                                   -ENODEV, NULL, 0);
+                }
+                broker_registry_release_provider(prov);
+
                 int32_t enodev = -ENODEV;
-                write(client_fd, &enodev, sizeof(int32_t));
+                ssize_t ignored = write(client_fd, &enodev, sizeof(int32_t));
+                (void)ignored;
                 break;
             }
 
-            broker_subsystems_on_bridge_reply(ctx, cmd, payload, payload_len,
-                                              ctx->resp_status, ctx->resp_payload, ctx->resp_size);
+            if (node->manager && node->manager->on_bridge_reply) {
+                node->manager->on_bridge_reply(ctx, node, cmd, payload, payload_len,
+                                               ctx->resp_status, ctx->resp_payload, ctx->resp_size);
+            }
 
             struct iovec riov[2];
-            riov[0].iov_base = &ctx->resp_status; riov[0].iov_len = sizeof(int32_t);
-            riov[1].iov_base = ctx->resp_payload; riov[1].iov_len = ctx->resp_size;
-            writev(client_fd, riov, (ctx->resp_size > 0) ? 2 : 1);
+            riov[0].iov_base = &ctx->resp_status;
+            riov[0].iov_len = sizeof(int32_t);
+            riov[1].iov_base = ctx->resp_payload;
+            riov[1].iov_len = ctx->resp_size;
+            ssize_t ignored = writev(client_fd, riov, (ctx->resp_size > 0) ? 2 : 1);
+            (void)ignored;
 
             ctx->response_ready = 0;
             pthread_mutex_unlock(&ctx->lock);
+            broker_registry_release_provider(prov);
         }
-
     }
+
 cleanup:
     printf("[Broker] Shim (FD %d) cleaned up.\n", client_fd);
-    broker_subsystems_handle_disconnect(ctx);
+    if (ctx->node && ctx->node->manager && ctx->node->manager->handle_disconnect) {
+        ctx->node->manager->handle_disconnect(ctx, ctx->node);
+    }
 
     pthread_mutex_lock(&g_clients_mutex);
     if (ctx->prev) ctx->prev->next = ctx->next;
@@ -183,6 +277,11 @@ cleanup:
     ctx->fd_count = 0;
     ctx->fd_send_index = 0;
     pthread_mutex_unlock(&ctx->lock);
+
+    if (ctx->node) {
+        broker_registry_release_node(ctx->node);
+        ctx->node = NULL;
+    }
 
     pthread_mutex_destroy(&ctx->lock);
     pthread_cond_destroy(&ctx->cond);

@@ -36,7 +36,8 @@ if(BUILD_SHIM STREQUAL "none")
     add_library(vsouchi_broker SHARED
         broker/main.c
         broker/clerk.c
-        broker/v4l2/monitor.c
+        broker/registry.c
+        broker/v4l2/manager.c
     )
     target_link_libraries(vsouchi_broker log)
 

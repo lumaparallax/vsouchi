@@ -124,4 +124,8 @@ typedef struct {
     uint64_t timestamp_ns;
 } IpcV4l2Buffer;
 
+typedef struct {
+    uint32_t device_caps;
+} IpcV4l2NodeMeta;
+
 #endif // VSOUCHI_V4L2_H

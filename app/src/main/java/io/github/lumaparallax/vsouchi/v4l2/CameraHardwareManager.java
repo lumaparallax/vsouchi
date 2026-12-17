@@ -76,7 +76,12 @@ public class CameraHardwareManager {
     public void probeAndPushCapabilities() {
         try {
             CameraManager manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+            if (manager == null) return;
+
             String[] cameraIds = manager.getCameraIdList();
+            if (cameraEngine != null) {
+                cameraEngine.clearNodes();
+            }
             bridge.nativeClearCameras();
 
             for (int i = 0; i < cameraIds.length; i++) {
@@ -175,11 +180,6 @@ public class CameraHardwareManager {
                 boolean hasFocus = (minFocus != null && minFocus > 0.0f);
                 float focusMaxVal = hasFocus ? minFocus : 0.0f;
 
-                /* Default diopters to primary boot sensor (camera 0) */
-                if (i == 0 && cameraEngine != null && hasFocus) {
-                    cameraEngine.setMaxFocusDiopters(focusMaxVal);
-                }
-
                 android.util.Range<Long> expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
                 boolean hasExposure = (expRange != null);
                 long minExp = hasExposure ? expRange.getLower() : 0;
@@ -191,10 +191,18 @@ public class CameraHardwareManager {
 
                 int[] aeFps = extractAeFpsTargets(chars);
 
-                bridge.nativeAddCamera(i, deviceName, cameraId, formats, resFmts, resWs, resHs, resFps,
+                int assignedNodeIndex = bridge.nativeAddCamera(i, deviceName, cameraId, formats, resFmts, resWs, resHs, resFps,
                         aeFps,
                         cfaVal, hasFocus, focusMaxVal, hasExposure, minExp, maxExp, orientation, hflip);
-                Logger.i(TAG, "Registered camera [" + i + "]: " + deviceName + " (ID " + cameraId + ")");
+                if (assignedNodeIndex >= 0) {
+                    if (cameraEngine != null) {
+                        cameraEngine.registerCameraNode(assignedNodeIndex, cameraId, focusMaxVal);
+                    }
+                    Logger.i(TAG, "Registered camera [" + i + "] as /dev/video" + assignedNodeIndex +
+                            ": " + deviceName + " (ID " + cameraId + ")");
+                } else {
+                    Logger.e(TAG, "Failed to register camera [" + i + "]: " + deviceName + " (ID " + cameraId + ")");
+                }
             }
         } catch (Exception e) {
             Logger.e(TAG, "Failed to probe camera capabilities", e);

@@ -49,7 +49,7 @@ int safe_read(int fd, void *buf, size_t count) {
     return (int)total;
 }
 
-static int open_broker_socket(const char *base_dir, const char *rel_node, const char *real_path, int minor) {
+static int open_broker_socket(uint32_t subsystem_id, const char *base_dir, const char *rel_node, const char *real_path, int minor) {
     if (!base_dir || !rel_node || !real_path) return -1;
     init_pointers();
 
@@ -100,7 +100,8 @@ static int open_broker_socket(const char *base_dir, const char *rel_node, const 
     IpcHandshakePacket hs = {
         .magic = VSOUCHI_IPC_MAGIC,
         .version = VSOUCHI_PROTOCOL_VER,
-        .video_index = (uint32_t)minor
+        .subsystem_id = subsystem_id,
+        .node_index = (uint32_t)minor
     };
 
     if (safe_write(fd, &hs, sizeof(hs)) != sizeof(hs)) {
@@ -126,7 +127,7 @@ static int open_broker_socket(const char *base_dir, const char *rel_node, const 
     return fd;
 }
 
-int shim_connect_broker_node(const char *rel_node, int minor, int flags, const ShimSubsystemOps *ops) {
+int shim_connect_broker_node(uint32_t subsystem_id, const char *rel_node, int minor, int flags, const ShimSubsystemOps *ops) {
     if (!rel_node) {
         return -1;
     }
@@ -138,7 +139,7 @@ int shim_connect_broker_node(const char *rel_node, int minor, int flags, const S
         return -1;
     }
 
-    int broker_fd = open_broker_socket(base_dir, rel_node, real_path, minor);
+    int broker_fd = open_broker_socket(subsystem_id, base_dir, rel_node, real_path, minor);
     if (broker_fd < 0) {
         return -1;
     }

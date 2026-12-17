@@ -9,14 +9,14 @@ import android.view.Surface;
 
 public class V4l2Bridge {
     public native void nativeClearCameras();
-    public native void nativeAddCamera(int index, String deviceName, String cameraId,
+    public native int nativeAddCamera(int index, String deviceName, String cameraId,
                                       int[] formats, int[] resFormats, int[] resWs, int[] resHs, int[] resFps,
                                       int[] aeFps,
                                       int cfa, boolean hasFocus, float minFocus, boolean hasExposure,
                                       long minExposure, long maxExposure, int orientation, int hflip);
 
-    public native Surface nativeCreateImageReader(int width, int height, int format, int maxImages);
-    public native void nativeDestroyImageReader();
+    public native Surface nativeCreateImageReader(int nodeIndex, int width, int height, int format, int maxImages);
+    public native void nativeDestroyImageReader(int nodeIndex);
 
     private CameraEngine cameraEngine;
 
@@ -24,34 +24,27 @@ public class V4l2Bridge {
         this.cameraEngine = engine;
     }
 
-    public void onSetControl(int controlId, int value) {
+    public void onSetControl(int nodeIndex, int controlId, int value) {
         if (cameraEngine != null) {
-            cameraEngine.applyControl(controlId, value);
+            cameraEngine.applyControl(nodeIndex, controlId, value);
         }
     }
 
-    /* Dispatched by Bridge C-core when userspace calls VIDIOC_S_INPUT */
-    public void onSelectInput(int index) {
+    public void onStreamOn(int nodeIndex, int width, int height, int fps, int format) {
         if (cameraEngine != null) {
-            cameraEngine.switchCamera(index);
+            cameraEngine.start(nodeIndex, width, height, fps, format);
         }
     }
 
-    public void onStreamOn(int width, int height, int fps, int format) {
+    public void onStreamOff(int nodeIndex) {
         if (cameraEngine != null) {
-            cameraEngine.start(width, height, fps, format);
+            cameraEngine.stopStream(nodeIndex);
         }
     }
 
-    public void onStreamOff() {
+    public void onDisconnect(int nodeIndex) {
         if (cameraEngine != null) {
-            cameraEngine.stopStream();
-        }
-    }
-
-    public void onDisconnect() {
-        if (cameraEngine != null) {
-            cameraEngine.destroy();
+            cameraEngine.destroy(nodeIndex);
         }
     }
 }

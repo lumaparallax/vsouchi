@@ -13,226 +13,321 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Range;
 import android.view.Surface;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import io.github.lumaparallax.vsouchi.Logger;
 
 public class CameraEngine {
     private static final String TAG = "vSouchi:Camera";
     private final Context context;
     private final V4l2Bridge bridge;
-    private final CaptureSessionController sessionController;
+    private final Map<Integer, CameraSessionSlot> slots = new HashMap<>();
 
-    private CameraDevice cameraDevice;
-    private CameraCaptureSession captureSession;
-    private Surface activeSurface;
+    private static final class CameraSessionSlot {
+        final int nodeIndex;
+        final String cameraId;
+        final CaptureSessionController sessionController;
 
-    private HandlerThread backgroundThread;
-    private Handler backgroundHandler;
+        CameraDevice cameraDevice;
+        CameraCaptureSession captureSession;
+        Surface activeSurface;
 
-    private volatile boolean isStreaming = false;
-    private volatile boolean isCameraBooting = false;
-    private int activeWidth = 0;
-    private int activeHeight = 0;
-    private int activeFps = 30;
-    private int activeFormat = ImageFormat.YUV_420_888;
-    private int targetCameraIndex = 0;
+        HandlerThread backgroundThread;
+        Handler backgroundHandler;
+
+        volatile boolean isStreaming = false;
+        volatile boolean isCameraBooting = false;
+        int activeWidth = 0;
+        int activeHeight = 0;
+        int activeFps = 30;
+        int activeFormat = ImageFormat.YUV_420_888;
+
+        CameraSessionSlot(int nodeIndex, String cameraId) {
+            this.nodeIndex = nodeIndex;
+            this.cameraId = cameraId;
+            this.sessionController = new CaptureSessionController();
+        }
+    }
 
     public CameraEngine(Context context, V4l2Bridge bridge) {
         this.context = context;
         this.bridge = bridge;
-        this.sessionController = new CaptureSessionController();
     }
 
-    public void setMaxFocusDiopters(float maxDiopters) {
-        sessionController.setMaxFocusDiopters(maxDiopters);
+    private CameraSessionSlot getSlot(int nodeIndex) {
+        synchronized (slots) {
+            return slots.get(nodeIndex);
+        }
     }
 
-    public synchronized void switchCamera(int index) {
-        if (targetCameraIndex == index) return;
-        targetCameraIndex = index;
-
-        /* Enforce sequential teardown before booting the next lens to avoid ISP lockups */
-        if (captureSession != null) {
-            try { captureSession.stopRepeating(); captureSession.abortCaptures(); } catch (Exception ignored) {}
-            try { captureSession.close(); } catch (Exception ignored) {}
-            captureSession = null;
-        }
-        if (cameraDevice != null) {
-            cameraDevice.close();
-            cameraDevice = null;
+    public void registerCameraNode(int nodeIndex, String cameraId, float maxFocusDiopters) {
+        CameraSessionSlot newSlot = new CameraSessionSlot(nodeIndex, cameraId);
+        if (maxFocusDiopters > 0.0f) {
+            newSlot.sessionController.setMaxFocusDiopters(maxFocusDiopters);
         }
 
-        bridge.nativeDestroyImageReader();
-        activeSurface = null;
-        activeWidth = 0;
-        activeHeight = 0;
-        isCameraBooting = false;
+        CameraSessionSlot previous;
+        synchronized (slots) {
+            previous = slots.put(nodeIndex, newSlot);
+        }
+        if (previous != null) {
+            destroySlot(previous);
+        }
+    }
+
+    public void clearNodes() {
+        List<CameraSessionSlot> snapshot;
+        synchronized (slots) {
+            snapshot = new ArrayList<>(slots.values());
+            slots.clear();
+        }
+        for (CameraSessionSlot slot : snapshot) {
+            destroySlot(slot);
+        }
     }
 
     @SuppressLint("MissingPermission")
-    public synchronized void start(int width, int height, int fps, int format) {
-        if (isStreaming && width == activeWidth && height == activeHeight && fps == activeFps && format == activeFormat) return;
-        isStreaming = false;
-
-        if (backgroundThread == null) {
-            backgroundThread = new HandlerThread("CameraThread");
-            backgroundThread.start();
-            backgroundHandler = new Handler(backgroundThread.getLooper());
+    public void start(int nodeIndex, int width, int height, int fps, int format) {
+        CameraSessionSlot slot = getSlot(nodeIndex);
+        if (slot == null) {
+            Logger.e(TAG, "start() called for unregistered nodeIndex=" + nodeIndex);
+            return;
         }
 
-        boolean needsNewReader = (activeSurface == null || width != activeWidth || height != activeHeight || format != activeFormat);
-
-        int template = (format == ImageFormat.RAW_SENSOR)
-                ? CameraDevice.TEMPLATE_STILL_CAPTURE
-                : CameraDevice.TEMPLATE_RECORD;
-        sessionController.setTemplateType(template);
-
-        if (needsNewReader) {
-            bridge.nativeDestroyImageReader();
-            activeSurface = bridge.nativeCreateImageReader(width, height, format, 4);
-
-            if (activeSurface == null) {
-                Logger.e(TAG, "FATAL: C-Bridge failed to allocate NDK ImageReader!", null);
+        synchronized (slot) {
+            if (slot.isStreaming &&
+                width == slot.activeWidth &&
+                height == slot.activeHeight &&
+                fps == slot.activeFps &&
+                format == slot.activeFormat) {
                 return;
             }
+            slot.isStreaming = false;
 
-            activeWidth = width;
-            activeHeight = height;
-            activeFps = fps;
-            activeFormat = format;
-
-            if (cameraDevice != null) {
-                if (captureSession != null) {
-                    try {
-                        captureSession.stopRepeating();
-                        captureSession.abortCaptures();
-                        captureSession.close();
-                    } catch (Exception ignored) {}
-                    captureSession = null;
-                }
-                createSession();
+            if (slot.backgroundThread == null) {
+                slot.backgroundThread = new HandlerThread("CameraThread-" + nodeIndex);
+                slot.backgroundThread.start();
+                slot.backgroundHandler = new Handler(slot.backgroundThread.getLooper());
             }
 
-        } else if (cameraDevice != null && captureSession != null) {
-            activeFps = fps;
-            sessionController.updateRepeatingRequest(cameraDevice, activeSurface, activeFps, captureSession, backgroundHandler);
-        }
+            boolean needsNewReader = (slot.activeSurface == null ||
+                    width != slot.activeWidth ||
+                    height != slot.activeHeight ||
+                    format != slot.activeFormat);
 
-        if (cameraDevice == null) {
-            if (isCameraBooting) return;
-            isCameraBooting = true;
-            try {
-                CameraManager manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
-                String[] ids = manager.getCameraIdList();
-                String cid = (targetCameraIndex >= 0 && targetCameraIndex < ids.length)
-                        ? ids[targetCameraIndex]
-                        : ids[0];
+            int template = (format == ImageFormat.RAW_SENSOR)
+                    ? CameraDevice.TEMPLATE_STILL_CAPTURE
+                    : CameraDevice.TEMPLATE_RECORD;
+            slot.sessionController.setTemplateType(template);
 
+            if (needsNewReader) {
+                bridge.nativeDestroyImageReader(nodeIndex);
+                slot.activeSurface = bridge.nativeCreateImageReader(nodeIndex, width, height, format, 4);
+
+                if (slot.activeSurface == null) {
+                    Logger.e(TAG, "FATAL: C-Bridge failed to allocate NDK ImageReader for node " + nodeIndex);
+                    return;
+                }
+
+                slot.activeWidth = width;
+                slot.activeHeight = height;
+                slot.activeFps = fps;
+                slot.activeFormat = format;
+
+                if (slot.cameraDevice != null) {
+                    if (slot.captureSession != null) {
+                        try {
+                            slot.captureSession.stopRepeating();
+                            slot.captureSession.abortCaptures();
+                            slot.captureSession.close();
+                        } catch (Exception ignored) {}
+                        slot.captureSession = null;
+                    }
+                    createSession(slot);
+                }
+            } else if (slot.cameraDevice != null && slot.captureSession != null) {
+                slot.activeFps = fps;
+                slot.sessionController.updateRepeatingRequest(
+                        slot.cameraDevice, slot.activeSurface, slot.activeFps,
+                        slot.captureSession, slot.backgroundHandler);
+            }
+
+            if (slot.cameraDevice == null && !slot.isCameraBooting) {
+                slot.isCameraBooting = true;
                 try {
-                    CameraCharacteristics chars = manager.getCameraCharacteristics(cid);
-                    Float minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
-                    if (minFocus != null && minFocus > 0.0f) {
-                        setMaxFocusDiopters(minFocus);
+                    CameraManager manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+                    if (manager == null) {
+                        slot.isCameraBooting = false;
+                        return;
                     }
-                    Range<Integer>[] ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-                    sessionController.setAvailableFpsRanges(ranges);
-                } catch (Exception ignored) {}
 
-                manager.openCamera(cid, new CameraDevice.StateCallback() {
-                    @Override
-                    public void onOpened(CameraDevice camera) {
-                        synchronized (CameraEngine.this) {
-                            isCameraBooting = false;
-                            /* Abandon configuration if stream was stopped before hardware finished opening */
-                            if (!isStreaming) {
-                                camera.close();
-                                return;
+                    try {
+                        CameraCharacteristics chars = manager.getCameraCharacteristics(slot.cameraId);
+                        Float minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+                        if (minFocus != null && minFocus > 0.0f) {
+                            slot.sessionController.setMaxFocusDiopters(minFocus);
+                        }
+                        Range<Integer>[] ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+                        slot.sessionController.setAvailableFpsRanges(ranges);
+                    } catch (Exception ignored) {}
+
+                    manager.openCamera(slot.cameraId, new CameraDevice.StateCallback() {
+                        @Override
+                        public void onOpened(CameraDevice camera) {
+                            synchronized (slot) {
+                                slot.isCameraBooting = false;
+                                /* Abandon configuration if stream was stopped before hardware finished opening */
+                                if (!slot.isStreaming) {
+                                    camera.close();
+                                    return;
+                                }
+                                slot.cameraDevice = camera;
+                                createSession(slot);
                             }
-                            cameraDevice = camera;
-                            createSession();
                         }
-                    }
-                    @Override public void onDisconnected(CameraDevice c) {
-                        synchronized (CameraEngine.this) {
-                            isCameraBooting = false;
-                            c.close(); cameraDevice = null;
-                        }
-                    }
-                    @Override public void onError(CameraDevice c, int e) {
-                        synchronized (CameraEngine.this) {
-                            isCameraBooting = false;
-                            c.close(); cameraDevice = null;
-                        }
-                    }
-                }, backgroundHandler);
-            } catch (Exception e) { isCameraBooting = false; }
-        }
 
-        isStreaming = true;
+                        @Override
+                        public void onDisconnected(CameraDevice c) {
+                            synchronized (slot) {
+                                slot.isCameraBooting = false;
+                                slot.isStreaming = false;
+                                c.close();
+                                if (slot.cameraDevice == c) {
+                                    slot.cameraDevice = null;
+                                }
+                                slot.captureSession = null;
+                            }
+                        }
+
+                        @Override
+                        public void onError(CameraDevice c, int e) {
+                            synchronized (slot) {
+                                slot.isCameraBooting = false;
+                                slot.isStreaming = false;
+                                c.close();
+                                if (slot.cameraDevice == c) {
+                                    slot.cameraDevice = null;
+                                }
+                                slot.captureSession = null;
+                            }
+                        }
+                    }, slot.backgroundHandler);
+                } catch (Exception e) {
+                    slot.isCameraBooting = false;
+                    Logger.e(TAG, "Failed to open camera " + slot.cameraId + " for node " + nodeIndex, e);
+                }
+            }
+
+            slot.isStreaming = true;
+        }
     }
 
-    private synchronized void createSession() {
-        if (activeSurface == null || cameraDevice == null) return;
+    private void createSession(CameraSessionSlot slot) {
+        if (slot.activeSurface == null || slot.cameraDevice == null) return;
 
         try {
-            cameraDevice.createCaptureSession(Arrays.asList(activeSurface), new CameraCaptureSession.StateCallback() {
+            slot.cameraDevice.createCaptureSession(Arrays.asList(slot.activeSurface), new CameraCaptureSession.StateCallback() {
                 @Override
                 public void onConfigured(CameraCaptureSession session) {
-                    synchronized (CameraEngine.this) {
+                    synchronized (slot) {
                         /* Do not start repeating requests if stream was stopped during session creation */
-                        if (!isStreaming || cameraDevice == null) {
+                        if (!slot.isStreaming || slot.cameraDevice == null) {
                             session.close();
                             return;
                         }
-                        captureSession = session;
-                        sessionController.updateRepeatingRequest(cameraDevice, activeSurface, activeFps, captureSession, backgroundHandler);
+                        slot.captureSession = session;
+                        slot.sessionController.updateRepeatingRequest(
+                                slot.cameraDevice, slot.activeSurface, slot.activeFps,
+                                slot.captureSession, slot.backgroundHandler);
                     }
                 }
-                @Override public void onConfigureFailed(CameraCaptureSession s) {
-                    Logger.e(TAG, "Hardware REJECTED the session!", null);
+
+                @Override
+                public void onConfigureFailed(CameraCaptureSession s) {
+                    Logger.e(TAG, "Hardware REJECTED capture session for node " + slot.nodeIndex + " (camera " + slot.cameraId + ")");
                 }
-            }, backgroundHandler);
+            }, slot.backgroundHandler);
         } catch (Exception e) {
-            Logger.e(TAG, "Session creation failed", e);
+            Logger.e(TAG, "Session creation failed for node " + slot.nodeIndex, e);
         }
     }
 
-    public synchronized void applyControl(int controlId, int value) {
-        if (isStreaming) {
-            sessionController.applyControl(controlId, value, cameraDevice, activeSurface, activeFps, captureSession, backgroundHandler);
+    public void applyControl(int nodeIndex, int controlId, int value) {
+        CameraSessionSlot slot = getSlot(nodeIndex);
+        if (slot == null) return;
+
+        synchronized (slot) {
+            if (slot.isStreaming) {
+                slot.sessionController.applyControl(
+                        controlId, value, slot.cameraDevice, slot.activeSurface,
+                        slot.activeFps, slot.captureSession, slot.backgroundHandler);
+            } else {
+                slot.sessionController.applyControl(
+                        controlId, value, null, null, slot.activeFps, null, null);
+            }
         }
     }
 
-    public synchronized void stopStream() {
-        isStreaming = false;
-        if (captureSession != null) {
-            try {
-                captureSession.stopRepeating();
-                captureSession.abortCaptures();
-            } catch (Exception ignored) {}
+    public void stopStream(int nodeIndex) {
+        CameraSessionSlot slot = getSlot(nodeIndex);
+        if (slot == null) return;
+
+        synchronized (slot) {
+            slot.isStreaming = false;
+            if (slot.captureSession != null) {
+                try {
+                    slot.captureSession.stopRepeating();
+                    slot.captureSession.abortCaptures();
+                } catch (Exception ignored) {}
+            }
         }
     }
 
-    public synchronized void destroy() {
-        isStreaming = false;
+    public void destroy(int nodeIndex) {
+        CameraSessionSlot slot = getSlot(nodeIndex);
+        if (slot != null) {
+            destroySlot(slot);
+        }
+    }
 
-        if (captureSession != null) {
-            try { captureSession.stopRepeating(); captureSession.abortCaptures(); } catch (Exception ignored) {}
-            try { captureSession.close(); } catch (Exception ignored) {}
-            captureSession = null;
+    public void destroyAll() {
+        clearNodes();
+    }
+
+    private void destroySlot(CameraSessionSlot slot) {
+        HandlerThread threadToStop;
+        synchronized (slot) {
+            slot.isStreaming = false;
+
+            if (slot.captureSession != null) {
+                try { slot.captureSession.stopRepeating(); slot.captureSession.abortCaptures(); } catch (Exception ignored) {}
+                try { slot.captureSession.close(); } catch (Exception ignored) {}
+                slot.captureSession = null;
+            }
+
+            if (slot.cameraDevice != null) {
+                slot.cameraDevice.close();
+                slot.cameraDevice = null;
+            }
+
+            bridge.nativeDestroyImageReader(slot.nodeIndex);
+            slot.activeSurface = null;
+
+            threadToStop = slot.backgroundThread;
+            slot.backgroundThread = null;
+            slot.backgroundHandler = null;
+
+            slot.activeWidth = 0;
+            slot.activeHeight = 0;
+            slot.isCameraBooting = false;
         }
 
-        if (cameraDevice != null) { cameraDevice.close(); cameraDevice = null; }
-
-        bridge.nativeDestroyImageReader();
-        activeSurface = null;
-
-        if (backgroundThread != null) {
-            backgroundThread.quitSafely();
-            try { backgroundThread.join(500); } catch (Exception ignored) {}
-            backgroundThread = null; backgroundHandler = null;
+        if (threadToStop != null) {
+            threadToStop.quitSafely();
+            try { threadToStop.join(500); } catch (Exception ignored) {}
         }
-
-        activeWidth = 0; activeHeight = 0; isCameraBooting = false;
     }
 }

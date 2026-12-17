@@ -27,6 +27,7 @@ public class ForegroundService extends Service {
     private V4l2Bridge v4l2Bridge;
     private CameraEngine cameraEngine;
     private CameraHardwareManager hardwareManager;
+    private volatile boolean bridgeLoopStarted = false;
 
     @Override
     public void onCreate() {
@@ -44,7 +45,7 @@ public class ForegroundService extends Service {
         int badgeColor = ContextCompat.getColor(this, R.color.notification_background);
         Notification notification = new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("vSouchi")
-                .setContentText("Rootless Virtual V4L2 Node")
+                .setContentText("Rootless Virtual Hardware Bridge")
                 .setSmallIcon(R.drawable.ic_notification)
                 .setColor(badgeColor)
                 .setOngoing(true)
@@ -72,37 +73,40 @@ public class ForegroundService extends Service {
         v4l2Bridge.setCameraEngine(cameraEngine);
 
         hardwareManager = new CameraHardwareManager(this, v4l2Bridge, cameraEngine);
-        hardwareManager.probeAndPushCapabilities();
 
         Logger.i(TAG, "Bridge Service created.");
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null) {
+        if (intent != null && !bridgeLoopStarted) {
             int socketFd = intent.getIntExtra("socket_fd", -1);
-            if (socketFd != -1) {
-                if (nativeBridge.nativeConnect(socketFd)) {
+            if (socketFd != -1 && nativeBridge.nativeConnect(socketFd)) {
+                bridgeLoopStarted = true;
 
-                    new Thread(() -> {
-                        nativeBridge.nativeStartLoop(socketFd);
+                new Thread(() -> {
+                    nativeBridge.nativeStartLoop(socketFd);
 
-                        Logger.i(TAG, "Daemon disconnected socket. Stopping service.");
+                    Logger.i(TAG, "Daemon disconnected socket. Stopping service.");
 
-                        if (cameraEngine != null) {
-                            cameraEngine.destroy();
-                        }
+                    if (cameraEngine != null) {
+                        cameraEngine.destroyAll();
+                    }
 
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                            stopForeground(Service.STOP_FOREGROUND_REMOVE);
-                        } else {
-                            stopForeground(true);
-                        }
-                        stopSelf();
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        stopForeground(Service.STOP_FOREGROUND_REMOVE);
+                    } else {
+                        stopForeground(true);
+                    }
+                    stopSelf();
+                }, "NativeBridgeLoop").start();
 
-                    }, "NativeBridgeLoop").start();
-
-                }
+                new Thread(() -> {
+                    nativeBridge.nativeInitProviders();
+                    if (hardwareManager != null) {
+                        hardwareManager.probeAndPushCapabilities();
+                    }
+                }, "BridgeProviderInit").start();
             }
         }
         return START_NOT_STICKY;
@@ -112,7 +116,7 @@ public class ForegroundService extends Service {
     public void onDestroy() {
         super.onDestroy();
         if (cameraEngine != null) {
-            cameraEngine.destroy();
+            cameraEngine.destroyAll();
         }
         Logger.i(TAG, "Bridge Service destroyed.");
     }

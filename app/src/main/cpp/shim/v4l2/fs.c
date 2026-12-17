@@ -127,9 +127,17 @@ static int is_virtual_node_active(const char *pathname) {
     char sock_path[VSOUCHI_PATH_MAX];
     int udev_minor = 0;
     if (strncmp(pathname, "/sys/", 5) == 0) {
-        int minor = parse_minor_from_path(pathname);
         const char *base_dir = vsouchi_get_vdev_path();
-        int n = snprintf(sock_path, sizeof(sock_path), "%s/video%d", base_dir, minor);
+        int n;
+        if (strcmp(pathname, "/sys/class/video4linux") == 0 ||
+            strcmp(pathname, "/sys/class/video4linux/") == 0 ||
+            strcmp(pathname, "/sys/devices/virtual/video4linux") == 0 ||
+            strcmp(pathname, "/sys/devices/virtual/video4linux/") == 0) {
+            n = snprintf(sock_path, sizeof(sock_path), "%s/sys/class/video4linux", base_dir);
+        } else {
+            int minor = parse_minor_from_path(pathname);
+            n = snprintf(sock_path, sizeof(sock_path), "%s/video%d", base_dir, minor);
+        }
         if (n < 0 || (size_t)n >= sizeof(sock_path)) return 0;
     } else if (get_udev_data_minor(pathname, &udev_minor)) {
         const char *base_dir = vsouchi_get_vdev_path();
@@ -148,7 +156,7 @@ static int open_v4l2_node(const char *pathname, int flags) {
         return -1;
     }
     int minor = parse_minor_from_path(pathname);
-    return shim_connect_broker_node(rel_node, minor, flags, &kV4l2ShimOps);
+    return shim_connect_broker_node(SUBSYSTEM_ID_V4L2, rel_node, minor, flags, &kV4l2ShimOps);
 }
 
 /* Virtual stat helpers */

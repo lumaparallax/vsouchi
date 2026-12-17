@@ -24,5 +24,6 @@ public class NativeBridge {
     }
 
     public native boolean nativeConnect(int udsFd);
+    public native void nativeInitProviders();
     public native void nativeStartLoop(int socketFd);
 }

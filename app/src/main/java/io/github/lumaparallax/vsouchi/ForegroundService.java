@@ -9,24 +9,23 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
 import androidx.core.content.ContextCompat;
-import io.github.lumaparallax.vsouchi.v4l2.CameraEngine;
-import io.github.lumaparallax.vsouchi.v4l2.CameraHardwareManager;
-import io.github.lumaparallax.vsouchi.v4l2.V4l2Bridge;
+import java.lang.reflect.Constructor;
 
 public class ForegroundService extends Service {
     private static final String TAG = "vSouchi:Service";
     private static final String CHANNEL_ID = "vsouchi_ipc_channel";
     private static final int NOTIFICATION_ID = 4040;
+    private static final String[] DEFAULT_SUBSYSTEM_BRIDGES = {
+        "io.github.lumaparallax.vsouchi.v4l2.V4l2Bridge"
+    };
 
     private NativeBridge nativeBridge;
-    private V4l2Bridge v4l2Bridge;
-    private CameraEngine cameraEngine;
-    private CameraHardwareManager hardwareManager;
     private volatile boolean bridgeLoopStarted = false;
 
     @Override
@@ -66,13 +65,20 @@ public class ForegroundService extends Service {
         }
 
         nativeBridge = new NativeBridge();
-        v4l2Bridge = new V4l2Bridge();
-        nativeBridge.registerBridge("v4l2", v4l2Bridge);
-
-        cameraEngine = new CameraEngine(this, v4l2Bridge);
-        v4l2Bridge.setCameraEngine(cameraEngine);
-
-        hardwareManager = new CameraHardwareManager(this, v4l2Bridge, cameraEngine);
+        for (String className : DEFAULT_SUBSYSTEM_BRIDGES) {
+            try {
+                Class<?> clazz = Class.forName(className);
+                Constructor<?> ctor = clazz.getConstructor(Context.class);
+                Object instance = ctor.newInstance(this);
+                if (instance instanceof SubsystemBridge) {
+                    nativeBridge.registerBridge((SubsystemBridge) instance);
+                }
+            } catch (ClassNotFoundException e) {
+                Logger.e(TAG, "Subsystem bridge class not found (missing module or stripped by R8): " + className, e);
+            } catch (Exception e) {
+                Logger.e(TAG, "Failed to initialize subsystem bridge: " + className, e);
+            }
+        }
 
         Logger.i(TAG, "Bridge Service created.");
     }
@@ -89,9 +95,7 @@ public class ForegroundService extends Service {
 
                     Logger.i(TAG, "Daemon disconnected socket. Stopping service.");
 
-                    if (cameraEngine != null) {
-                        cameraEngine.destroyAll();
-                    }
+                    nativeBridge.notifyBridgeDisconnected();
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         stopForeground(Service.STOP_FOREGROUND_REMOVE);
@@ -103,9 +107,7 @@ public class ForegroundService extends Service {
 
                 new Thread(() -> {
                     nativeBridge.nativeInitProviders();
-                    if (hardwareManager != null) {
-                        hardwareManager.probeAndPushCapabilities();
-                    }
+                    nativeBridge.notifyBridgeConnected();
                 }, "BridgeProviderInit").start();
             }
         }
@@ -115,8 +117,8 @@ public class ForegroundService extends Service {
     @Override
     public void onDestroy() {
         super.onDestroy();
-        if (cameraEngine != null) {
-            cameraEngine.destroyAll();
+        if (nativeBridge != null) {
+            nativeBridge.notifyDestroy();
         }
         Logger.i(TAG, "Bridge Service destroyed.");
     }

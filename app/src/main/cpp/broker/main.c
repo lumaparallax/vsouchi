@@ -292,8 +292,8 @@ static void* provider_router_thread_func(void* arg) {
         pthread_mutex_unlock(&g_clients_mutex);
     }
 
-    if (provider->active) {
-        printf("[Broker] Provider %u (subsystem %u) stream lost. Triggering reset.\n",
+    if (broker_registry_on_provider_disconnect(provider_id)) {
+        printf("[Broker] Provider %u (subsystem %u) stream lost. Preserving nodes for grace reconnect.\n",
                provider_id, subsystem_id);
         IpcProviderDesc reset_desc;
         memset(&reset_desc, 0, sizeof(reset_desc));
@@ -301,7 +301,6 @@ static void* provider_router_thread_func(void* arg) {
         reset_desc.provider_id = provider_id;
         snprintf(reset_desc.name, sizeof(reset_desc.name), "%s", provider->name);
 
-        broker_registry_unregister_provider(provider_id);
         broker_send_ctrl_event(CTRL_RESET_PROVIDER, -EIO, &reset_desc, sizeof(reset_desc));
     }
 
@@ -459,6 +458,29 @@ static void* master_ctrl_thread_func(void* arg) {
 
             if (hdr.flags & CTRL_FLAG_REQUEST) {
                 send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, rc, NULL, 0);
+            }
+        } else if (hdr.msg_type == CTRL_PRUNE_NODES) {
+            for (int i = 0; i < fd_count; i++) {
+                if (fds[i] >= 0) close(fds[i]);
+            }
+
+            if (hdr.payload_size < sizeof(IpcPruneNodesDesc)) {
+                if (hdr.flags & CTRL_FLAG_REQUEST) {
+                    send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, -EINVAL, NULL, 0);
+                }
+                continue;
+            }
+
+            IpcPruneNodesDesc desc;
+            memcpy(&desc, ctrl_payload, sizeof(desc));
+            int pruned = broker_registry_prune_stale_nodes(desc.subsystem_id, desc.provider_id);
+            if (pruned > 0) {
+                printf("[Broker] Pruned %d stale node(s) for subsystem %u (provider %u).\n",
+                       pruned, desc.subsystem_id, desc.provider_id);
+            }
+
+            if (hdr.flags & CTRL_FLAG_REQUEST) {
+                send_master_ctrl_reply(master_fd, hdr.msg_type, hdr.req_id, 0, NULL, 0);
             }
         } else {
             for (int i = 0; i < fd_count; i++) {

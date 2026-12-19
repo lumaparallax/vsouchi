@@ -22,13 +22,19 @@
 
 static JavaVM *g_v4l2_jvm = NULL;
 static jobject g_v4l2_bridge_obj = NULL;
+
 static jmethodID method_onStreamOn = NULL;
 static jmethodID method_onStreamOff = NULL;
 static jmethodID method_onDisconnect = NULL;
 static jmethodID method_onSetControl = NULL;
+static jmethodID method_onBridgeConnected = NULL;
 
 static BridgeProviderChannel *g_v4l2_channel = NULL;
 static pthread_mutex_t g_v4l2_channel_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_v4l2_shutting_down = 0;
+static int g_recovery_active = 0;
+static int g_recovery_joinable = 0;
+static pthread_t g_recovery_tid;
 
 static int v4l2_provider_dispatch(BridgeProviderChannel *channel, const IpcOutboundHeader *hdr,
                                   const void *payload, uint32_t kernel_version) {
@@ -65,6 +71,84 @@ static int v4l2_provider_dispatch(BridgeProviderChannel *channel, const IpcOutbo
     return 0;
 }
 
+static const BridgeProviderOps kV4l2ProviderOps;
+
+static void *v4l2_recovery_thread_func(void *arg) {
+    (void)arg;
+
+    pthread_mutex_lock(&g_v4l2_channel_mutex);
+    int shutting_down = g_v4l2_shutting_down;
+    pthread_mutex_unlock(&g_v4l2_channel_mutex);
+
+    if (shutting_down) {
+        goto done;
+    }
+
+    BridgeProviderChannel *ch = bridge_register_provider(
+        SUBSYSTEM_ID_V4L2, V4L2_CAMERA_PROVIDER_ID, "v4l2-camera", &kV4l2ProviderOps, NULL);
+
+    if (ch != NULL) {
+        int adopt = 0;
+        pthread_mutex_lock(&g_v4l2_channel_mutex);
+        if (!g_v4l2_shutting_down && g_v4l2_channel == NULL) {
+            g_v4l2_channel = ch;
+            adopt = 1;
+        }
+        pthread_mutex_unlock(&g_v4l2_channel_mutex);
+
+        if (!adopt) {
+            bridge_unregister_provider(ch);
+            goto done;
+        }
+
+        JavaVM *jvm = g_v4l2_jvm;
+        jobject bridge_obj = NULL;
+        jmethodID on_connected_mid = NULL;
+
+        pthread_mutex_lock(&g_v4l2_channel_mutex);
+        if (!g_v4l2_shutting_down) {
+            bridge_obj = g_v4l2_bridge_obj;
+            on_connected_mid = method_onBridgeConnected;
+        }
+        pthread_mutex_unlock(&g_v4l2_channel_mutex);
+
+        if (jvm && bridge_obj && on_connected_mid) {
+            JNIEnv *env = NULL;
+            int attached = 0;
+            jint res = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6);
+            if (res == JNI_EDETACHED) {
+                if ((*jvm)->AttachCurrentThread(jvm, &env, NULL) == 0) {
+                    attached = 1;
+                }
+            }
+            if (env) {
+                (*env)->CallVoidMethod(env, bridge_obj, on_connected_mid);
+                if ((*env)->ExceptionCheck(env)) {
+                    (*env)->ExceptionClear(env);
+                }
+            }
+            if (attached) {
+                (*jvm)->DetachCurrentThread(jvm);
+            }
+        }
+    } else {
+        pthread_mutex_lock(&g_v4l2_channel_mutex);
+        shutting_down = g_v4l2_shutting_down;
+        pthread_mutex_unlock(&g_v4l2_channel_mutex);
+
+        if (!shutting_down) {
+            LOGE("V4L2 provider re-registration failed; pruning orphaned grace nodes");
+            bridge_prune_stale_nodes(SUBSYSTEM_ID_V4L2, V4L2_CAMERA_PROVIDER_ID);
+        }
+    }
+
+done:
+    pthread_mutex_lock(&g_v4l2_channel_mutex);
+    g_recovery_active = 0;
+    pthread_mutex_unlock(&g_v4l2_channel_mutex);
+    return NULL;
+}
+
 static void v4l2_provider_on_reset(BridgeProviderChannel *channel, int32_t reason_status) {
     LOGI("V4L2 provider channel reset (status=%d)", reason_status);
 
@@ -90,6 +174,32 @@ static void v4l2_provider_on_reset(BridgeProviderChannel *channel, int32_t reaso
             v4l2_bind_node_index(i, -1);
         }
     }
+
+    pthread_t stale_tid;
+    int need_join = 0;
+    pthread_mutex_lock(&g_v4l2_channel_mutex);
+    if (!g_v4l2_shutting_down && !g_recovery_active && g_recovery_joinable) {
+        stale_tid = g_recovery_tid;
+        g_recovery_joinable = 0;
+        need_join = 1;
+    }
+    pthread_mutex_unlock(&g_v4l2_channel_mutex);
+
+    if (need_join) {
+        pthread_join(stale_tid, NULL);
+    }
+
+    pthread_mutex_lock(&g_v4l2_channel_mutex);
+    if (!g_v4l2_shutting_down && !g_recovery_active && !g_recovery_joinable) {
+        g_recovery_active = 1;
+        if (pthread_create(&g_recovery_tid, NULL, v4l2_recovery_thread_func, NULL) == 0) {
+            g_recovery_joinable = 1;
+        } else {
+            g_recovery_active = 0;
+            LOGE("Failed to spawn V4L2 recovery thread");
+        }
+    }
+    pthread_mutex_unlock(&g_v4l2_channel_mutex);
 }
 
 static void v4l2_provider_cleanup(BridgeProviderChannel *channel) {
@@ -130,6 +240,42 @@ static int register_node_with_broker(V4l2NodeContext *node) {
     return assigned_idx;
 }
 
+int v4l2_jni_notify_stream_on(V4l2NodeContext *node) {
+    if (!node || !g_v4l2_jvm || !g_v4l2_bridge_obj || method_onStreamOn == NULL) {
+        return -ENODEV;
+    }
+
+    JNIEnv *env = NULL;
+    int attached = 0;
+    jint res = (*g_v4l2_jvm)->GetEnv(g_v4l2_jvm, (void **)&env, JNI_VERSION_1_6);
+    if (res == JNI_EDETACHED) {
+        if ((*g_v4l2_jvm)->AttachCurrentThread(g_v4l2_jvm, &env, NULL) == 0) {
+            attached = 1;
+        }
+    }
+    if (!env) return -EIO;
+
+    pthread_mutex_lock(&node->mutex);
+    jint node_idx = (jint)node->node_index;
+    jint sw = (jint)v4l2_get_sensor_width(node);
+    jint sh = (jint)v4l2_get_sensor_height(node);
+    jint fps = (jint)v4l2_get_fps(node);
+    jint afmt = (jint)v4l2_get_android_format(node);
+    pthread_mutex_unlock(&node->mutex);
+
+    jint rc = (*env)->CallIntMethod(env, g_v4l2_bridge_obj, method_onStreamOn,
+                                    node_idx, sw, sh, fps, afmt);
+
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        rc = -EIO;
+    }
+    if (attached) {
+        (*g_v4l2_jvm)->DetachCurrentThread(g_v4l2_jvm);
+    }
+    return (int)rc;
+}
+
 void v4l2_jni_notify_signal(V4l2NodeContext *node, int signal) {
     if (!node || !g_v4l2_jvm || !g_v4l2_bridge_obj) return;
 
@@ -145,17 +291,7 @@ void v4l2_jni_notify_signal(V4l2NodeContext *node, int signal) {
 
     jint node_idx = (jint)node->node_index;
 
-    if (signal == 1 && method_onStreamOn != NULL) {
-        pthread_mutex_lock(&node->mutex);
-        jint sw = (jint)v4l2_get_sensor_width(node);
-        jint sh = (jint)v4l2_get_sensor_height(node);
-        jint fps = (jint)v4l2_get_fps(node);
-        jint afmt = (jint)v4l2_get_android_format(node);
-        pthread_mutex_unlock(&node->mutex);
-
-        (*env)->CallVoidMethod(env, g_v4l2_bridge_obj, method_onStreamOn,
-                               node_idx, sw, sh, fps, afmt);
-    } else if (signal == 2 && method_onStreamOff != NULL) {
+    if (signal == 2 && method_onStreamOff != NULL) {
         (*env)->CallVoidMethod(env, g_v4l2_bridge_obj, method_onStreamOff, node_idx);
     } else if (signal == 3 && method_onDisconnect != NULL) {
         (*env)->CallVoidMethod(env, g_v4l2_bridge_obj, method_onDisconnect, node_idx);
@@ -181,6 +317,12 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_V4l2Bridge_nativ
     (void)env;
     (void)thiz;
     v4l2_clear_cameras();
+}
+
+JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_V4l2Bridge_nativePruneStaleNodes(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    bridge_prune_stale_nodes(SUBSYSTEM_ID_V4L2, V4L2_CAMERA_PROVIDER_ID);
 }
 
 JNIEXPORT jint JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_V4l2Bridge_nativeAddCamera(
@@ -238,6 +380,10 @@ JNIEXPORT jint JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_V4l2Bridge_nativ
 }
 
 void v4l2_jni_init(JNIEnv *env, jobject thiz) {
+    pthread_mutex_lock(&g_v4l2_channel_mutex);
+    g_v4l2_shutting_down = 0;
+    pthread_mutex_unlock(&g_v4l2_channel_mutex);
+
     (*env)->GetJavaVM(env, &g_v4l2_jvm);
 
     if (g_v4l2_bridge_obj != NULL) {
@@ -255,10 +401,11 @@ void v4l2_jni_init(JNIEnv *env, jobject thiz) {
     if (v4l2BridgeLocal != NULL) {
         g_v4l2_bridge_obj = (*env)->NewGlobalRef(env, v4l2BridgeLocal);
         jclass v4l2Clazz = (*env)->GetObjectClass(env, v4l2BridgeLocal);
-        method_onStreamOn = (*env)->GetMethodID(env, v4l2Clazz, "onStreamOn", "(IIIII)V");
+        method_onStreamOn = (*env)->GetMethodID(env, v4l2Clazz, "onStreamOn", "(IIIII)I");
         method_onStreamOff = (*env)->GetMethodID(env, v4l2Clazz, "onStreamOff", "(I)V");
         method_onDisconnect = (*env)->GetMethodID(env, v4l2Clazz, "onDisconnect", "(I)V");
         method_onSetControl = (*env)->GetMethodID(env, v4l2Clazz, "onSetControl", "(III)V");
+        method_onBridgeConnected = (*env)->GetMethodID(env, v4l2Clazz, "onBridgeConnected", "()V");
         (*env)->DeleteLocalRef(env, v4l2Clazz);
         (*env)->DeleteLocalRef(env, v4l2BridgeLocal);
     }
@@ -287,6 +434,21 @@ void v4l2_jni_init(JNIEnv *env, jobject thiz) {
 
 void v4l2_jni_cleanup(JNIEnv *env, jobject thiz) {
     (void)thiz;
+
+    pthread_t recovery_tid;
+    int join_recovery = 0;
+    pthread_mutex_lock(&g_v4l2_channel_mutex);
+    g_v4l2_shutting_down = 1;
+    if (g_recovery_joinable) {
+        recovery_tid = g_recovery_tid;
+        g_recovery_joinable = 0;
+        join_recovery = 1;
+    }
+    pthread_mutex_unlock(&g_v4l2_channel_mutex);
+
+    if (join_recovery) {
+        pthread_join(recovery_tid, NULL);
+    }
 
     v4l2_stop_all_node_workers();
 
@@ -321,6 +483,7 @@ void v4l2_jni_cleanup(JNIEnv *env, jobject thiz) {
     method_onStreamOff = NULL;
     method_onDisconnect = NULL;
     method_onSetControl = NULL;
+    method_onBridgeConnected = NULL;
 }
 
 static const BridgeSubsystemOps kV4l2BridgeOps = {

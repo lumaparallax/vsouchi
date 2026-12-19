@@ -66,6 +66,7 @@ int bridge_register_node(uint32_t subsystem_id, uint32_t provider_id,
                          const void *meta, uint32_t meta_size,
                          int *out_node_index);
 int bridge_unregister_node(uint32_t subsystem_id, uint32_t provider_id, int node_index);
+int bridge_prune_stale_nodes(uint32_t subsystem_id, uint32_t provider_id);
 
 int bridge_provider_send_reply(BridgeProviderChannel *channel, uint32_t subsystem_id,
                                uint32_t node_index, uint32_t client_fd,

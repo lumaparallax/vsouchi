@@ -18,6 +18,7 @@
 #include <sys/time.h>
 #include "shim/internal.h"
 #include "vsouchi_ipc.h"
+#include "vsouchi_v4l2.h"
 
 #ifndef V4L2_CTRL_CLASS_USER
 #define V4L2_CTRL_CLASS_USER 0x00980000

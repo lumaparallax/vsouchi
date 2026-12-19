@@ -15,16 +15,24 @@ import android.util.Range;
 import android.view.Surface;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import io.github.lumaparallax.vsouchi.Logger;
 
 public class CameraEngine {
     private static final String TAG = "vSouchi:Camera";
+    private static final int ERR_EBUSY = -16;
+    private static final int ERR_EIO = -5;
+
     private final Context context;
     private final V4l2Bridge bridge;
     private final Map<Integer, CameraSessionSlot> slots = new HashMap<>();
+    private Set<Set<String>> concurrentCameraSets = Collections.emptySet();
+    private volatile boolean forceConcurrentOverride = Boolean.getBoolean("vsouchi.v4l2.force_parallel");
 
     private static final class CameraSessionSlot {
         final int nodeIndex;
@@ -39,6 +47,7 @@ public class CameraEngine {
         Handler backgroundHandler;
 
         volatile boolean isStreaming = false;
+        volatile boolean isStarting = false;
         volatile boolean isCameraBooting = false;
         int activeWidth = 0;
         int activeHeight = 0;
@@ -89,139 +98,246 @@ public class CameraEngine {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    public void start(int nodeIndex, int width, int height, int fps, int format) {
-        CameraSessionSlot slot = getSlot(nodeIndex);
-        if (slot == null) {
-            Logger.e(TAG, "start() called for unregistered nodeIndex=" + nodeIndex);
-            return;
+    public void setConcurrentCameraSets(Set<Set<String>> sets) {
+        Set<Set<String>> copy = new HashSet<>();
+        if (sets != null) {
+            for (Set<String> group : sets) {
+                if (group != null && !group.isEmpty()) {
+                    copy.add(Collections.unmodifiableSet(new HashSet<>(group)));
+                }
+            }
+        }
+        synchronized (slots) {
+            this.concurrentCameraSets = Collections.unmodifiableSet(copy);
+        }
+    }
+
+    public void setForceConcurrentOverride(boolean override) {
+        this.forceConcurrentOverride = override;
+    }
+
+    public boolean isForceConcurrentOverride() {
+        return this.forceConcurrentOverride;
+    }
+
+    private boolean isConcurrentAllowedLocked(int requestedNodeIndex, String requestedCameraId) {
+        Set<String> requiredIds = new HashSet<>();
+        requiredIds.add(requestedCameraId);
+
+        for (CameraSessionSlot other : slots.values()) {
+            if (other.nodeIndex == requestedNodeIndex) {
+                continue;
+            }
+            if (other.isStreaming || other.isStarting || other.isCameraBooting) {
+                requiredIds.add(other.cameraId);
+            }
         }
 
-        synchronized (slot) {
-            if (slot.isStreaming &&
-                width == slot.activeWidth &&
-                height == slot.activeHeight &&
-                fps == slot.activeFps &&
-                format == slot.activeFormat) {
-                return;
+        if (requiredIds.size() <= 1) {
+            return true;
+        }
+
+        if (forceConcurrentOverride) {
+            return true;
+        }
+
+        for (Set<String> group : concurrentCameraSets) {
+            if (group.containsAll(requiredIds)) {
+                return true;
             }
-            slot.isStreaming = false;
+        }
+        return false;
+    }
 
-            if (slot.backgroundThread == null) {
-                slot.backgroundThread = new HandlerThread("CameraThread-" + nodeIndex);
-                slot.backgroundThread.start();
-                slot.backgroundHandler = new Handler(slot.backgroundThread.getLooper());
+    @SuppressLint("MissingPermission")
+    public int start(int nodeIndex, int width, int height, int fps, int format) {
+        boolean weReservedBoot = false;
+        boolean weReservedStart = false;
+        boolean openCameraDispatched = false;
+        CameraSessionSlot slot;
+
+        synchronized (slots) {
+            slot = slots.get(nodeIndex);
+            if (slot == null) {
+                Logger.e(TAG, "start() called for unregistered nodeIndex=" + nodeIndex);
+                return ERR_EIO;
             }
 
-            boolean needsNewReader = (slot.activeSurface == null ||
-                    width != slot.activeWidth ||
-                    height != slot.activeHeight ||
-                    format != slot.activeFormat);
-
-            int template = (format == ImageFormat.RAW_SENSOR)
-                    ? CameraDevice.TEMPLATE_STILL_CAPTURE
-                    : CameraDevice.TEMPLATE_RECORD;
-            slot.sessionController.setTemplateType(template);
-
-            if (needsNewReader) {
-                bridge.nativeDestroyImageReader(nodeIndex);
-                slot.activeSurface = bridge.nativeCreateImageReader(nodeIndex, width, height, format, 4);
-
-                if (slot.activeSurface == null) {
-                    Logger.e(TAG, "FATAL: C-Bridge failed to allocate NDK ImageReader for node " + nodeIndex);
-                    return;
+            synchronized (slot) {
+                if (slot.isStreaming &&
+                    width == slot.activeWidth &&
+                    height == slot.activeHeight &&
+                    fps == slot.activeFps &&
+                    format == slot.activeFormat) {
+                    return 0;
                 }
 
-                slot.activeWidth = width;
-                slot.activeHeight = height;
-                slot.activeFps = fps;
-                slot.activeFormat = format;
-
-                if (slot.cameraDevice != null) {
-                    if (slot.captureSession != null) {
-                        try {
-                            slot.captureSession.stopRepeating();
-                            slot.captureSession.abortCaptures();
-                            slot.captureSession.close();
-                        } catch (Exception ignored) {}
-                        slot.captureSession = null;
+                if (!slot.isStreaming || (slot.cameraDevice == null && !slot.isCameraBooting)) {
+                    if (!isConcurrentAllowedLocked(nodeIndex, slot.cameraId)) {
+                        Logger.e(TAG, "Blocked concurrent camera start for node " + nodeIndex +
+                                " (camera " + slot.cameraId + "): unsupported combination");
+                        return ERR_EBUSY;
                     }
-                    createSession(slot);
+                    if (slot.cameraDevice == null && !slot.isCameraBooting) {
+                        slot.isCameraBooting = true;
+                        weReservedBoot = true;
+                    }
                 }
-            } else if (slot.cameraDevice != null && slot.captureSession != null) {
-                slot.activeFps = fps;
-                slot.sessionController.updateRepeatingRequest(
-                        slot.cameraDevice, slot.activeSurface, slot.activeFps,
-                        slot.captureSession, slot.backgroundHandler);
+                slot.isStarting = true;
+                weReservedStart = true;
+            }
+        }
+
+        try {
+            if (getSlot(nodeIndex) != slot) {
+                return ERR_EIO;
             }
 
-            if (slot.cameraDevice == null && !slot.isCameraBooting) {
-                slot.isCameraBooting = true;
-                try {
-                    CameraManager manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
-                    if (manager == null) {
-                        slot.isCameraBooting = false;
-                        return;
+            synchronized (slot) {
+                if (weReservedBoot && !slot.isCameraBooting) {
+                    return ERR_EIO;
+                }
+
+                if (slot.isStreaming &&
+                    width == slot.activeWidth &&
+                    height == slot.activeHeight &&
+                    fps == slot.activeFps &&
+                    format == slot.activeFormat) {
+                    return 0;
+                }
+                slot.isStreaming = false;
+
+                if (slot.backgroundThread == null) {
+                    slot.backgroundThread = new HandlerThread("CameraThread-" + nodeIndex);
+                    slot.backgroundThread.start();
+                    slot.backgroundHandler = new Handler(slot.backgroundThread.getLooper());
+                }
+
+                boolean needsNewReader = (slot.activeSurface == null ||
+                        width != slot.activeWidth ||
+                        height != slot.activeHeight ||
+                        format != slot.activeFormat);
+
+                int template = (format == ImageFormat.RAW_SENSOR)
+                        ? CameraDevice.TEMPLATE_STILL_CAPTURE
+                        : CameraDevice.TEMPLATE_RECORD;
+                slot.sessionController.setTemplateType(template);
+
+                if (needsNewReader) {
+                    bridge.nativeDestroyImageReader(nodeIndex);
+                    slot.activeSurface = bridge.nativeCreateImageReader(nodeIndex, width, height, format, 4);
+
+                    if (slot.activeSurface == null) {
+                        Logger.e(TAG, "FATAL: C-Bridge failed to allocate NDK ImageReader for node " + nodeIndex);
+                        return ERR_EIO;
                     }
 
+                    slot.activeWidth = width;
+                    slot.activeHeight = height;
+                    slot.activeFps = fps;
+                    slot.activeFormat = format;
+
+                    if (slot.cameraDevice != null) {
+                        if (slot.captureSession != null) {
+                            try {
+                                slot.captureSession.stopRepeating();
+                                slot.captureSession.abortCaptures();
+                                slot.captureSession.close();
+                            } catch (Exception ignored) {}
+                            slot.captureSession = null;
+                        }
+                        createSession(slot);
+                    }
+                } else if (slot.cameraDevice != null && slot.captureSession != null) {
+                    slot.activeFps = fps;
+                    slot.sessionController.updateRepeatingRequest(
+                            slot.cameraDevice, slot.activeSurface, slot.activeFps,
+                            slot.captureSession, slot.backgroundHandler);
+                }
+
+                if (slot.cameraDevice == null && (weReservedBoot || !slot.isCameraBooting)) {
+                    slot.isCameraBooting = true;
                     try {
-                        CameraCharacteristics chars = manager.getCameraCharacteristics(slot.cameraId);
-                        Float minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
-                        if (minFocus != null && minFocus > 0.0f) {
-                            slot.sessionController.setMaxFocusDiopters(minFocus);
-                        }
-                        Range<Integer>[] ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-                        slot.sessionController.setAvailableFpsRanges(ranges);
-                    } catch (Exception ignored) {}
-
-                    manager.openCamera(slot.cameraId, new CameraDevice.StateCallback() {
-                        @Override
-                        public void onOpened(CameraDevice camera) {
-                            synchronized (slot) {
-                                slot.isCameraBooting = false;
-                                /* Abandon configuration if stream was stopped before hardware finished opening */
-                                if (!slot.isStreaming) {
-                                    camera.close();
-                                    return;
-                                }
-                                slot.cameraDevice = camera;
-                                createSession(slot);
-                            }
+                        CameraManager manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+                        if (manager == null) {
+                            slot.isCameraBooting = false;
+                            return ERR_EIO;
                         }
 
-                        @Override
-                        public void onDisconnected(CameraDevice c) {
-                            synchronized (slot) {
-                                slot.isCameraBooting = false;
-                                slot.isStreaming = false;
-                                c.close();
-                                if (slot.cameraDevice == c) {
-                                    slot.cameraDevice = null;
-                                }
-                                slot.captureSession = null;
+                        try {
+                            CameraCharacteristics chars = manager.getCameraCharacteristics(slot.cameraId);
+                            Float minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+                            if (minFocus != null && minFocus > 0.0f) {
+                                slot.sessionController.setMaxFocusDiopters(minFocus);
                             }
-                        }
+                            Range<Integer>[] ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+                            slot.sessionController.setAvailableFpsRanges(ranges);
+                        } catch (Exception ignored) {}
 
-                        @Override
-                        public void onError(CameraDevice c, int e) {
-                            synchronized (slot) {
-                                slot.isCameraBooting = false;
-                                slot.isStreaming = false;
-                                c.close();
-                                if (slot.cameraDevice == c) {
-                                    slot.cameraDevice = null;
+                        manager.openCamera(slot.cameraId, new CameraDevice.StateCallback() {
+                            @Override
+                            public void onOpened(CameraDevice camera) {
+                                synchronized (slot) {
+                                    slot.isCameraBooting = false;
+                                    if (!slot.isStreaming) {
+                                        camera.close();
+                                        return;
+                                    }
+                                    slot.cameraDevice = camera;
+                                    createSession(slot);
                                 }
-                                slot.captureSession = null;
                             }
-                        }
-                    }, slot.backgroundHandler);
-                } catch (Exception e) {
+
+                            @Override
+                            public void onDisconnected(CameraDevice c) {
+                                synchronized (slot) {
+                                    slot.isCameraBooting = false;
+                                    slot.isStreaming = false;
+                                    c.close();
+                                    if (slot.cameraDevice == c) {
+                                        slot.cameraDevice = null;
+                                    }
+                                    slot.captureSession = null;
+                                }
+                            }
+
+                            @Override
+                            public void onError(CameraDevice c, int e) {
+                                synchronized (slot) {
+                                    slot.isCameraBooting = false;
+                                    slot.isStreaming = false;
+                                    c.close();
+                                    if (slot.cameraDevice == c) {
+                                        slot.cameraDevice = null;
+                                    }
+                                    slot.captureSession = null;
+                                }
+                            }
+                        }, slot.backgroundHandler);
+                        openCameraDispatched = true;
+                    } catch (Exception e) {
+                        slot.isCameraBooting = false;
+                        Logger.e(TAG, "Failed to open camera " + slot.cameraId + " for node " + nodeIndex, e);
+                        return ERR_EIO;
+                    }
+                } else if (weReservedBoot && slot.cameraDevice != null) {
                     slot.isCameraBooting = false;
-                    Logger.e(TAG, "Failed to open camera " + slot.cameraId + " for node " + nodeIndex, e);
+                }
+
+                slot.isStreaming = true;
+                return 0;
+            }
+        } finally {
+            if (weReservedStart || (weReservedBoot && !openCameraDispatched)) {
+                synchronized (slot) {
+                    if (weReservedStart) {
+                        slot.isStarting = false;
+                    }
+                    if (weReservedBoot && !openCameraDispatched) {
+                        slot.isCameraBooting = false;
+                    }
                 }
             }
-
-            slot.isStreaming = true;
         }
     }
 
@@ -301,6 +417,7 @@ public class CameraEngine {
         HandlerThread threadToStop;
         synchronized (slot) {
             slot.isStreaming = false;
+            slot.isStarting = false;
 
             if (slot.captureSession != null) {
                 try { slot.captureSession.stopRepeating(); slot.captureSession.abortCaptures(); } catch (Exception ignored) {}

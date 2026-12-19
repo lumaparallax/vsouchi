@@ -19,6 +19,7 @@
 #include "shim/internal.h"
 #include "shim/v4l2/v4l2.h"
 #include "vsouchi_ipc.h"
+#include "vsouchi_v4l2.h"
 
 void *v4l2_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset) {
     return mmap64(addr, length, prot, flags, fd, (off64_t)offset);

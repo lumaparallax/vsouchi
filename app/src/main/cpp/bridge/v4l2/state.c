@@ -181,7 +181,7 @@ static void* node_fifo_worker_func(void* arg) {
         int signal = v4l2_handle_command(item.channel, node, &item.hdr,
                                          (item.hdr.payload_size > 0) ? item.payload : NULL,
                                          item.kernel_version);
-        if (signal > 0) {
+        if (signal > 0 && signal != 1) {
             v4l2_jni_notify_signal(node, signal);
         }
 

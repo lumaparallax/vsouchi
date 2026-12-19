@@ -32,6 +32,7 @@
 #define CTRL_REGISTER_NODE       0x0103U
 #define CTRL_UNREGISTER_NODE     0x0104U
 #define CTRL_RESET_PROVIDER      0x0105U
+#define CTRL_PRUNE_NODES         0x0106U
 
 // Generic provider stream commands
 #define CMD_DISCONNECT           0x1D
@@ -52,6 +53,11 @@ typedef struct {
     uint32_t provider_id;
     char     name[32];
 } IpcProviderDesc;
+
+typedef struct {
+    uint32_t subsystem_id;
+    uint32_t provider_id;
+} IpcPruneNodesDesc;
 
 typedef struct {
     uint32_t subsystem_id;
@@ -105,9 +111,8 @@ static inline const char* vsouchi_get_vdev_path(void) {
         snprintf(path, sizeof(path), "%s/tmp/vdev", prefix);
         return path;
     }
+
     return "/tmp/vdev";
 }
-
-#include "vsouchi_v4l2.h"
 
 #endif // VSOUCHI_IPC_H

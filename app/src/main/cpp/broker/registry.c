@@ -343,10 +343,75 @@ void broker_registry_unregister_provider(uint32_t provider_id) {
     }
 }
 
+int broker_registry_on_provider_disconnect(uint32_t provider_id) {
+    ProviderContext *target = NULL;
+    int destroy_prov = 0;
+
+    VirtualNodeEntry *grace_nodes[MAX_BROKER_NODES];
+    int grace_count = 0;
+
+    pthread_mutex_lock(&g_registry_mutex);
+    for (int i = 0; i < MAX_BROKER_PROVIDERS; i++) {
+        if (g_providers[i] && g_providers[i]->provider_id == provider_id && g_providers[i]->active) {
+            target = g_providers[i];
+            g_providers[i] = NULL;
+            target->active = 0;
+            target->refcount--;
+            if (target->refcount <= 0) {
+                destroy_prov = 1;
+            }
+            break;
+        }
+    }
+
+    if (target) {
+        for (int i = 0; i < MAX_BROKER_NODES; i++) {
+            VirtualNodeEntry *node = g_nodes[i];
+            if (node && node->active && node->provider_id == provider_id) {
+                int already_grace = node->grace_pending;
+                node->grace_pending = 1;
+                if (!already_grace) {
+                    node->refcount++;
+                    grace_nodes[grace_count++] = node;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_registry_mutex);
+
+    if (target) {
+        pthread_mutex_lock(&target->tx_mutex);
+        if (target->stream_fd >= 0) {
+            shutdown(target->stream_fd, SHUT_RDWR);
+        }
+        pthread_mutex_unlock(&target->tx_mutex);
+        if (destroy_prov) {
+            destroy_provider_struct(target);
+        }
+    }
+
+    for (int i = 0; i < grace_count; i++) {
+        VirtualNodeEntry *node = grace_nodes[i];
+        if (node->manager && node->manager->on_provider_disconnect) {
+            node->manager->on_provider_disconnect(node);
+        }
+        broker_registry_release_node(node);
+    }
+
+    if (target) {
+        fail_clients_for_provider(provider_id);
+        return 1;
+    }
+    return 0;
+}
+
 void broker_registry_on_master_disconnect(void) {
     ProviderContext *detached[MAX_BROKER_PROVIDERS];
     int destroy_flags[MAX_BROKER_PROVIDERS];
     int detached_count = 0;
+
+    VirtualNodeEntry *grace_nodes[MAX_BROKER_NODES];
+    int grace_count = 0;
 
     pthread_mutex_lock(&g_registry_mutex);
     for (int i = 0; i < MAX_BROKER_PROVIDERS; i++) {
@@ -365,7 +430,12 @@ void broker_registry_on_master_disconnect(void) {
     for (int i = 0; i < MAX_BROKER_NODES; i++) {
         VirtualNodeEntry *node = g_nodes[i];
         if (node && node->active) {
+            int already_grace = node->grace_pending;
             node->grace_pending = 1;
+            if (!already_grace) {
+                node->refcount++;
+                grace_nodes[grace_count++] = node;
+            }
         }
     }
     pthread_mutex_unlock(&g_registry_mutex);
@@ -380,6 +450,14 @@ void broker_registry_on_master_disconnect(void) {
         if (destroy_flags[i]) {
             destroy_provider_struct(p);
         }
+    }
+
+    for (int i = 0; i < grace_count; i++) {
+        VirtualNodeEntry *node = grace_nodes[i];
+        if (node->manager && node->manager->on_provider_disconnect) {
+            node->manager->on_provider_disconnect(node);
+        }
+        broker_registry_release_node(node);
     }
 
     // Wake any clients currently mid-flight waiting on a reply from the dropped bridge
@@ -679,6 +757,52 @@ int broker_registry_unregister_node(uint32_t subsystem_id, int node_index) {
     notify_listener_loop();
     broker_registry_release_node(target);
     return 0;
+}
+
+int broker_registry_prune_stale_nodes(uint32_t subsystem_id, uint32_t provider_id) {
+    VirtualNodeEntry *teardown_list[MAX_BROKER_NODES];
+    int teardown_count = 0;
+
+    pthread_mutex_lock(&g_registry_mutex);
+    for (int i = 0; i < MAX_BROKER_NODES; i++) {
+        VirtualNodeEntry *n = g_nodes[i];
+        if (n && n->active && n->grace_pending &&
+            n->subsystem_id == subsystem_id && n->provider_id == provider_id) {
+            n->active = 0;
+            n->grace_pending = 0;
+            teardown_list[teardown_count++] = n;
+        }
+    }
+    if (teardown_count > 0) {
+        pthread_cond_broadcast(&g_registry_cond);
+    }
+    pthread_mutex_unlock(&g_registry_mutex);
+
+    for (int i = 0; i < teardown_count; i++) {
+        VirtualNodeEntry *node = teardown_list[i];
+        int do_fs_teardown = 0;
+
+        pthread_mutex_lock(&g_registry_mutex);
+        if (!node->torn_down) {
+            node->torn_down = 1;
+            do_fs_teardown = 1;
+        }
+        pthread_mutex_unlock(&g_registry_mutex);
+
+        if (do_fs_teardown && node->manager && node->manager->teardown_node) {
+            node->manager->teardown_node(g_base_dir, node);
+        }
+        if (node->listen_fd >= 0) {
+            shutdown(node->listen_fd, SHUT_RDWR);
+        }
+        fail_clients_for_node(node);
+        broker_registry_release_node(node);
+    }
+
+    if (teardown_count > 0) {
+        notify_listener_loop();
+    }
+    return teardown_count;
 }
 
 VirtualNodeEntry *broker_registry_retain_node(uint32_t subsystem_id, int node_index) {

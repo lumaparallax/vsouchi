@@ -924,7 +924,6 @@ static int handle_stream_on_off(const V4l2CmdContext *ctx) {
 
         node->is_streaming = 1;
         node->frame_sequence = 0;
-        signal = 1;
 
         if (node->event_fd >= 0) {
             struct pollfd pfd = { .fd = node->event_fd, .events = POLLIN };
@@ -934,19 +933,38 @@ static int handle_stream_on_off(const V4l2CmdContext *ctx) {
                 (void)ignored;
             }
         }
-    } else {
-        node->is_streaming = 0;
-        signal = 2;
-        for (uint32_t i = 0; i < node->buffer_count; i++) {
-            node->buffer_state[i] = 0;
+        pthread_mutex_unlock(&node->mutex);
+
+        int start_rc = v4l2_jni_notify_stream_on(node);
+        if (start_rc < 0) {
+            pthread_mutex_lock(&node->mutex);
+            node->is_streaming = 0;
+            pthread_cond_broadcast(&node->cond);
+            pthread_mutex_unlock(&node->mutex);
+            if (ctx->client_fd != 0) {
+                v4l2_send_error(ctx, -start_rc);
+            }
+            return 0;
         }
-        if (node->event_fd >= 0) {
-            uint64_t wake_val = 1;
-            ssize_t ignored = write(node->event_fd, &wake_val, sizeof(wake_val));
-            (void)ignored;
+
+        if (ctx->client_fd != 0) {
+            char ack = 'A';
+            v4l2_send_reply(ctx, 0, &ack, 1);
         }
-        pthread_cond_broadcast(&node->cond);
+        return 0;
     }
+
+    node->is_streaming = 0;
+    signal = 2;
+    for (uint32_t i = 0; i < node->buffer_count; i++) {
+        node->buffer_state[i] = 0;
+    }
+    if (node->event_fd >= 0) {
+        uint64_t wake_val = 1;
+        ssize_t ignored = write(node->event_fd, &wake_val, sizeof(wake_val));
+        (void)ignored;
+    }
+    pthread_cond_broadcast(&node->cond);
     pthread_mutex_unlock(&node->mutex);
 
     if (ctx->client_fd != 0) {

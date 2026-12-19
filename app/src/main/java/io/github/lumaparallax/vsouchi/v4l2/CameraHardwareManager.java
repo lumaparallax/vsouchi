@@ -12,6 +12,8 @@ import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.os.Build;
 import android.util.Size;
+import java.util.Collections;
+import java.util.Set;
 import io.github.lumaparallax.vsouchi.Logger;
 
 public class CameraHardwareManager {
@@ -81,6 +83,18 @@ public class CameraHardwareManager {
             String[] cameraIds = manager.getCameraIdList();
             if (cameraEngine != null) {
                 cameraEngine.clearNodes();
+                Set<Set<String>> concurrentSets = Collections.emptySet();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        Set<Set<String>> queried = manager.getConcurrentCameraIds();
+                        if (queried != null) {
+                            concurrentSets = queried;
+                        }
+                    } catch (Exception e) {
+                        Logger.e(TAG, "Failed to query concurrent camera IDs", e);
+                    }
+                }
+                cameraEngine.setConcurrentCameraSets(concurrentSets);
             }
             bridge.nativeClearCameras();
 
@@ -204,6 +218,7 @@ public class CameraHardwareManager {
                     Logger.e(TAG, "Failed to register camera [" + i + "]: " + deviceName + " (ID " + cameraId + ")");
                 }
             }
+            bridge.nativePruneStaleNodes();
         } catch (Exception e) {
             Logger.e(TAG, "Failed to probe camera capabilities", e);
         }

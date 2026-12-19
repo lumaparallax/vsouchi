@@ -13,6 +13,7 @@
 #include <linux/videodev2.h>
 #include <media/NdkImageReader.h>
 #include "vsouchi_ipc.h"
+#include "vsouchi_v4l2.h"
 #include "bridge/internal.h"
 
 #define MAX_BUFFERS              8
@@ -143,6 +144,7 @@ int v4l2_enqueue_node_work(BridgeProviderChannel *channel, V4l2NodeContext *node
                            const IpcOutboundHeader *hdr, const void *payload,
                            uint32_t kernel_version);
 void v4l2_stop_all_node_workers(void);
+int v4l2_jni_notify_stream_on(V4l2NodeContext *node);
 void v4l2_jni_notify_signal(V4l2NodeContext *node, int signal);
 
 static inline int is_node_rotated_90_270(const V4l2NodeContext *node) {

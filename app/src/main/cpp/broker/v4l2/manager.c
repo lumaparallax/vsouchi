@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include "broker/internal.h"
 #include "vsouchi_ipc.h"
+#include "vsouchi_v4l2.h"
 
 typedef struct {
     int stream_owner_fd;
@@ -618,17 +619,34 @@ static void v4l2_handle_disconnect(ClientContext *ctx, VirtualNodeEntry *node) {
     }
 }
 
+static void v4l2_on_provider_disconnect(VirtualNodeEntry *node) {
+    if (!node || !node->manager_state) return;
+
+    V4l2NodeState *state = (V4l2NodeState *)node->manager_state;
+    pthread_mutex_lock(&state->lock);
+    state->stream_owner_fd = -1;
+    state->reqbufs_pending = 0;
+    state->is_streaming = 0;
+    state->hardware_warm = 0;
+    if (state->watchdog_pending) {
+        state->watchdog_pending = 0;
+        pthread_cond_signal(&state->watchdog_cond);
+    }
+    pthread_mutex_unlock(&state->lock);
+}
+
 static const BrokerSubsystemManager kV4l2BrokerManager = {
-    .subsystem_id        = SUBSYSTEM_ID_V4L2,
-    .name                = "v4l2",
-    .materialize_node    = v4l2_materialize_node,
-    .teardown_node       = v4l2_teardown_node,
-    .validate_node_index = v4l2_validate_node_index,
-    .init_node_state     = v4l2_init_node_state,
-    .destroy_node_state  = v4l2_destroy_node_state,
-    .handle_command      = v4l2_handle_command,
-    .on_bridge_reply     = v4l2_on_bridge_reply,
-    .handle_disconnect   = v4l2_handle_disconnect,
+    .subsystem_id           = SUBSYSTEM_ID_V4L2,
+    .name                   = "v4l2",
+    .materialize_node       = v4l2_materialize_node,
+    .teardown_node          = v4l2_teardown_node,
+    .validate_node_index    = v4l2_validate_node_index,
+    .init_node_state        = v4l2_init_node_state,
+    .destroy_node_state     = v4l2_destroy_node_state,
+    .handle_command         = v4l2_handle_command,
+    .on_bridge_reply        = v4l2_on_bridge_reply,
+    .handle_disconnect      = v4l2_handle_disconnect,
+    .on_provider_disconnect = v4l2_on_provider_disconnect,
 };
 
 __attribute__((constructor)) static void v4l2_broker_register(void) {

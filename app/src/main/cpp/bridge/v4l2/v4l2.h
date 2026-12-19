@@ -10,6 +10,7 @@
 #include <jni.h>
 #include <stdint.h>
 #include "vsouchi_ipc.h"
+#include "vsouchi_v4l2.h"
 #include "bridge/internal.h"
 
 typedef struct V4l2NodeContext V4l2NodeContext;

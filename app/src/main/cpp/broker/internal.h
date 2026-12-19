@@ -96,6 +96,7 @@ struct BrokerSubsystemManager {
                             const void *req_payload, size_t req_len,
                             int32_t resp_status, const void *resp_payload, size_t resp_len);
     void (*handle_disconnect)(ClientContext *ctx, VirtualNodeEntry *node);
+    void (*on_provider_disconnect)(VirtualNodeEntry *node);
 };
 
 extern ClientContext *g_clients_head;
@@ -127,6 +128,7 @@ VirtualNodeEntry *broker_registry_retain_by_listen_fd(int listen_fd);
 ProviderContext *broker_registry_register_provider(uint32_t subsystem_id, uint32_t provider_id,
                                                    const char *name, int stream_fd);
 void broker_registry_unregister_provider(uint32_t provider_id);
+int broker_registry_on_provider_disconnect(uint32_t provider_id);
 void broker_registry_on_master_disconnect(void);
 ProviderContext *broker_registry_retain_provider(uint32_t provider_id);
 ProviderContext *broker_registry_retain_node_provider(VirtualNodeEntry *node);
@@ -136,6 +138,7 @@ void broker_registry_release_provider(ProviderContext *provider);
 int broker_registry_register_node(const IpcNodeDesc *desc, const void *meta, uint32_t meta_size,
                                   int *out_node_index);
 int broker_registry_unregister_node(uint32_t subsystem_id, int node_index);
+int broker_registry_prune_stale_nodes(uint32_t subsystem_id, uint32_t provider_id);
 VirtualNodeEntry *broker_registry_retain_node(uint32_t subsystem_id, int node_index);
 void broker_registry_release_node(VirtualNodeEntry *node);
 void broker_registry_teardown_all(void);

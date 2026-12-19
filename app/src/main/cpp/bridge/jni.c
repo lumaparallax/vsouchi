@@ -557,6 +557,15 @@ int bridge_unregister_node(uint32_t subsystem_id, uint32_t provider_id, int node
     return bridge_send_ctrl_request(CTRL_UNREGISTER_NODE, &desc, sizeof(desc), -1, NULL, 0, NULL);
 }
 
+int bridge_prune_stale_nodes(uint32_t subsystem_id, uint32_t provider_id) {
+    IpcPruneNodesDesc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.subsystem_id = subsystem_id;
+    desc.provider_id = provider_id;
+
+    return bridge_send_ctrl_request(CTRL_PRUNE_NODES, &desc, sizeof(desc), -1, NULL, 0, NULL);
+}
+
 int bridge_provider_send_reply(BridgeProviderChannel *channel, uint32_t subsystem_id,
                                uint32_t node_index, uint32_t client_fd,
                                int32_t status, const void *payload, uint32_t payload_size) {

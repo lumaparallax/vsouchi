@@ -34,6 +34,14 @@ public class CameraEngine {
     private Set<Set<String>> concurrentCameraSets = Collections.emptySet();
     private volatile boolean forceConcurrentOverride = Boolean.getBoolean("vsouchi.v4l2.force_parallel");
 
+    private enum SlotState {
+        IDLE,
+        STARTING,
+        OPENING,
+        STREAMING,
+        WARM_IDLE
+    }
+
     private static final class CameraSessionSlot {
         final int nodeIndex;
         final String cameraId;
@@ -46,9 +54,9 @@ public class CameraEngine {
         HandlerThread backgroundThread;
         Handler backgroundHandler;
 
-        volatile boolean isStreaming = false;
-        volatile boolean isStarting = false;
-        volatile boolean isCameraBooting = false;
+        volatile SlotState state = SlotState.IDLE;
+        int deviceGen = 0;
+        int sessionGen = 0;
         int activeWidth = 0;
         int activeHeight = 0;
         int activeFps = 30;
@@ -128,7 +136,8 @@ public class CameraEngine {
             if (other.nodeIndex == requestedNodeIndex) {
                 continue;
             }
-            if (other.isStreaming || other.isStarting || other.isCameraBooting) {
+            SlotState st = other.state;
+            if (st == SlotState.STARTING || st == SlotState.OPENING || st == SlotState.STREAMING) {
                 requiredIds.add(other.cameraId);
             }
         }
@@ -151,10 +160,8 @@ public class CameraEngine {
 
     @SuppressLint("MissingPermission")
     public int start(int nodeIndex, int width, int height, int fps, int format) {
-        boolean weReservedBoot = false;
-        boolean weReservedStart = false;
-        boolean openCameraDispatched = false;
         CameraSessionSlot slot;
+        SlotState prevState;
 
         synchronized (slots) {
             slot = slots.get(nodeIndex);
@@ -164,7 +171,7 @@ public class CameraEngine {
             }
 
             synchronized (slot) {
-                if (slot.isStreaming &&
+                if (slot.state == SlotState.STREAMING &&
                     width == slot.activeWidth &&
                     height == slot.activeHeight &&
                     fps == slot.activeFps &&
@@ -172,19 +179,15 @@ public class CameraEngine {
                     return 0;
                 }
 
-                if (!slot.isStreaming || (slot.cameraDevice == null && !slot.isCameraBooting)) {
+                if (slot.state != SlotState.STREAMING) {
                     if (!isConcurrentAllowedLocked(nodeIndex, slot.cameraId)) {
                         Logger.e(TAG, "Blocked concurrent camera start for node " + nodeIndex +
                                 " (camera " + slot.cameraId + "): unsupported combination");
                         return ERR_EBUSY;
                     }
-                    if (slot.cameraDevice == null && !slot.isCameraBooting) {
-                        slot.isCameraBooting = true;
-                        weReservedBoot = true;
-                    }
                 }
-                slot.isStarting = true;
-                weReservedStart = true;
+                prevState = slot.state;
+                slot.state = SlotState.STARTING;
             }
         }
 
@@ -194,18 +197,9 @@ public class CameraEngine {
             }
 
             synchronized (slot) {
-                if (weReservedBoot && !slot.isCameraBooting) {
+                if (slot.state != SlotState.STARTING) {
                     return ERR_EIO;
                 }
-
-                if (slot.isStreaming &&
-                    width == slot.activeWidth &&
-                    height == slot.activeHeight &&
-                    fps == slot.activeFps &&
-                    format == slot.activeFormat) {
-                    return 0;
-                }
-                slot.isStreaming = false;
 
                 if (slot.backgroundThread == null) {
                     slot.backgroundThread = new HandlerThread("CameraThread-" + nodeIndex);
@@ -239,6 +233,7 @@ public class CameraEngine {
 
                     if (slot.cameraDevice != null) {
                         if (slot.captureSession != null) {
+                            slot.sessionGen++;
                             try {
                                 slot.captureSession.stopRepeating();
                                 slot.captureSession.abortCaptures();
@@ -246,21 +241,35 @@ public class CameraEngine {
                             } catch (Exception ignored) {}
                             slot.captureSession = null;
                         }
-                        createSession(slot);
+                        slot.state = SlotState.STREAMING;
+                        if (!createSession(slot)) {
+                            slot.state = SlotState.WARM_IDLE;
+                            return ERR_EIO;
+                        }
                     }
-                } else if (slot.cameraDevice != null && slot.captureSession != null) {
+                } else if (slot.cameraDevice != null) {
                     slot.activeFps = fps;
-                    slot.sessionController.updateRepeatingRequest(
-                            slot.cameraDevice, slot.activeSurface, slot.activeFps,
-                            slot.captureSession, slot.backgroundHandler);
+                    slot.state = SlotState.STREAMING;
+                    if (slot.captureSession != null) {
+                        slot.sessionController.updateRepeatingRequest(
+                                slot.cameraDevice, slot.activeSurface, slot.activeFps,
+                                slot.captureSession, slot.backgroundHandler);
+                    } else if (!createSession(slot)) {
+                        slot.state = SlotState.WARM_IDLE;
+                        return ERR_EIO;
+                    }
+                } else {
+                    slot.activeFps = fps;
                 }
 
-                if (slot.cameraDevice == null && (weReservedBoot || !slot.isCameraBooting)) {
-                    slot.isCameraBooting = true;
+                if (slot.cameraDevice == null) {
+                    if (prevState == SlotState.OPENING) {
+                        slot.state = SlotState.OPENING;
+                        return 0;
+                    }
                     try {
                         CameraManager manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
                         if (manager == null) {
-                            slot.isCameraBooting = false;
                             return ERR_EIO;
                         }
 
@@ -274,83 +283,98 @@ public class CameraEngine {
                             slot.sessionController.setAvailableFpsRanges(ranges);
                         } catch (Exception ignored) {}
 
+                        final int devGen = ++slot.deviceGen;
                         manager.openCamera(slot.cameraId, new CameraDevice.StateCallback() {
                             @Override
                             public void onOpened(CameraDevice camera) {
+                                boolean shouldNotify = false;
                                 synchronized (slot) {
-                                    slot.isCameraBooting = false;
-                                    if (!slot.isStreaming) {
+                                    if (devGen != slot.deviceGen) {
                                         camera.close();
                                         return;
                                     }
-                                    slot.cameraDevice = camera;
-                                    createSession(slot);
+                                    if (slot.state == SlotState.OPENING) {
+                                        slot.cameraDevice = camera;
+                                        slot.state = SlotState.STREAMING;
+                                        if (!createSession(slot)) {
+                                            slot.state = SlotState.WARM_IDLE;
+                                            shouldNotify = true;
+                                        }
+                                    } else if (slot.state == SlotState.STARTING) {
+                                        slot.cameraDevice = camera;
+                                    } else {
+                                        slot.deviceGen++;
+                                        camera.close();
+                                    }
+                                }
+                                if (shouldNotify) {
+                                    bridge.nativeOnCameraStopped(slot.nodeIndex);
                                 }
                             }
 
                             @Override
                             public void onDisconnected(CameraDevice c) {
-                                synchronized (slot) {
-                                    slot.isCameraBooting = false;
-                                    slot.isStreaming = false;
-                                    c.close();
-                                    if (slot.cameraDevice == c) {
-                                        slot.cameraDevice = null;
-                                    }
-                                    slot.captureSession = null;
-                                }
+                                handleDeviceClosed(slot, c, devGen);
                             }
 
                             @Override
                             public void onError(CameraDevice c, int e) {
-                                synchronized (slot) {
-                                    slot.isCameraBooting = false;
-                                    slot.isStreaming = false;
-                                    c.close();
-                                    if (slot.cameraDevice == c) {
-                                        slot.cameraDevice = null;
-                                    }
-                                    slot.captureSession = null;
-                                }
+                                handleDeviceClosed(slot, c, devGen);
                             }
                         }, slot.backgroundHandler);
-                        openCameraDispatched = true;
+                        slot.state = SlotState.OPENING;
                     } catch (Exception e) {
-                        slot.isCameraBooting = false;
                         Logger.e(TAG, "Failed to open camera " + slot.cameraId + " for node " + nodeIndex, e);
                         return ERR_EIO;
                     }
-                } else if (weReservedBoot && slot.cameraDevice != null) {
-                    slot.isCameraBooting = false;
                 }
 
-                slot.isStreaming = true;
                 return 0;
             }
+
         } finally {
-            if (weReservedStart || (weReservedBoot && !openCameraDispatched)) {
-                synchronized (slot) {
-                    if (weReservedStart) {
-                        slot.isStarting = false;
-                    }
-                    if (weReservedBoot && !openCameraDispatched) {
-                        slot.isCameraBooting = false;
-                    }
+            synchronized (slot) {
+                if (slot.state == SlotState.STARTING) {
+                    slot.state = (slot.cameraDevice != null) ? SlotState.WARM_IDLE : SlotState.IDLE;
                 }
             }
         }
     }
 
-    private void createSession(CameraSessionSlot slot) {
-        if (slot.activeSurface == null || slot.cameraDevice == null) return;
+    private void handleDeviceClosed(CameraSessionSlot slot, CameraDevice c, int devGen) {
+        boolean shouldNotify = false;
+        synchronized (slot) {
+            c.close();
+            if (devGen != slot.deviceGen) {
+                return;
+            }
+            slot.deviceGen++;
+            slot.sessionGen++;
+            if (slot.cameraDevice == c) {
+                slot.cameraDevice = null;
+            }
+            slot.captureSession = null;
+            if (slot.state != SlotState.IDLE) {
+                slot.state = SlotState.IDLE;
+                shouldNotify = true;
+            }
+        }
+        if (shouldNotify) {
+            bridge.nativeOnCameraStopped(slot.nodeIndex);
+        }
+    }
 
+    private boolean createSession(CameraSessionSlot slot) {
+        if (slot.activeSurface == null || slot.cameraDevice == null) return false;
+
+        final int sessGen = ++slot.sessionGen;
         try {
             slot.cameraDevice.createCaptureSession(Arrays.asList(slot.activeSurface), new CameraCaptureSession.StateCallback() {
                 @Override
                 public void onConfigured(CameraCaptureSession session) {
                     synchronized (slot) {
-                        /* Do not start repeating requests if stream was stopped during session creation */
-                        if (!slot.isStreaming || slot.cameraDevice == null) {
+                        /* Do not start repeating requests if stream was stopped or replaced during session creation */
+                        if (sessGen != slot.sessionGen || slot.state != SlotState.STREAMING || slot.cameraDevice == null) {
                             session.close();
                             return;
                         }
@@ -364,10 +388,28 @@ public class CameraEngine {
                 @Override
                 public void onConfigureFailed(CameraCaptureSession s) {
                     Logger.e(TAG, "Hardware REJECTED capture session for node " + slot.nodeIndex + " (camera " + slot.cameraId + ")");
+                    boolean shouldNotify = false;
+                    synchronized (slot) {
+                        try { s.close(); } catch (Exception ignored) {}
+                        if (sessGen != slot.sessionGen) {
+                            return;
+                        }
+                        slot.sessionGen++;
+                        slot.captureSession = null;
+                        if (slot.state == SlotState.STREAMING || slot.state == SlotState.OPENING) {
+                            slot.state = (slot.cameraDevice != null) ? SlotState.WARM_IDLE : SlotState.IDLE;
+                            shouldNotify = true;
+                        }
+                    }
+                    if (shouldNotify) {
+                        bridge.nativeOnCameraStopped(slot.nodeIndex);
+                    }
                 }
             }, slot.backgroundHandler);
+            return true;
         } catch (Exception e) {
             Logger.e(TAG, "Session creation failed for node " + slot.nodeIndex, e);
+            return false;
         }
     }
 
@@ -376,7 +418,7 @@ public class CameraEngine {
         if (slot == null) return;
 
         synchronized (slot) {
-            if (slot.isStreaming) {
+            if (slot.state == SlotState.STREAMING) {
                 slot.sessionController.applyControl(
                         controlId, value, slot.cameraDevice, slot.activeSurface,
                         slot.activeFps, slot.captureSession, slot.backgroundHandler);
@@ -392,7 +434,7 @@ public class CameraEngine {
         if (slot == null) return;
 
         synchronized (slot) {
-            slot.isStreaming = false;
+            slot.state = (slot.cameraDevice != null) ? SlotState.WARM_IDLE : SlotState.IDLE;
             if (slot.captureSession != null) {
                 try {
                     slot.captureSession.stopRepeating();
@@ -416,8 +458,9 @@ public class CameraEngine {
     private void destroySlot(CameraSessionSlot slot) {
         HandlerThread threadToStop;
         synchronized (slot) {
-            slot.isStreaming = false;
-            slot.isStarting = false;
+            slot.state = SlotState.IDLE;
+            slot.deviceGen++;
+            slot.sessionGen++;
 
             if (slot.captureSession != null) {
                 try { slot.captureSession.stopRepeating(); slot.captureSession.abortCaptures(); } catch (Exception ignored) {}
@@ -439,7 +482,6 @@ public class CameraEngine {
 
             slot.activeWidth = 0;
             slot.activeHeight = 0;
-            slot.isCameraBooting = false;
         }
 
         if (threadToStop != null) {

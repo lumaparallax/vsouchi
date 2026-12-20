@@ -20,6 +20,7 @@
 #define MAX_FPS_PER_RES          16
 #define MAX_V4L2_NODES           16
 #define NODE_WORK_QUEUE_SIZE     32
+#define NODE_DQ_QUEUE_SIZE       8
 #define V4L2_CAMERA_PROVIDER_ID  1U
 
 typedef struct {
@@ -62,6 +63,12 @@ typedef struct {
     uint8_t payload[VSOUCHI_MAX_PAYLOAD];
     uint32_t kernel_version;
 } V4l2WorkItem;
+
+typedef struct {
+    BridgeProviderChannel *channel;
+    uint32_t client_fd;
+    IpcV4l2Buffer buf;
+} V4l2DqbufItem;
 
 typedef struct V4l2NodeContext {
     int in_use;
@@ -124,6 +131,16 @@ typedef struct V4l2NodeContext {
     pthread_t work_tid;
     pthread_mutex_t work_mutex;
     pthread_cond_t work_cond;
+
+    // Per-node lazy DQBUF worker isolating blocked frame waits across cameras
+    V4l2DqbufItem dq_queue[NODE_DQ_QUEUE_SIZE];
+    int dq_head;
+    int dq_tail;
+    int dq_count;
+    int dq_running;
+    pthread_t dq_tid;
+    pthread_mutex_t dq_mutex;
+    pthread_cond_t dq_cond;
 } V4l2NodeContext;
 
 extern V4l2NodeContext g_v4l2_nodes[MAX_V4L2_NODES];
@@ -137,6 +154,8 @@ uint32_t v4l2_get_current_frame_size(const V4l2NodeContext *node);
 uint32_t get_max_fps_for_res(const V4l2NodeContext *node, uint32_t w, uint32_t h);
 
 void v4l2_free_buffers(V4l2NodeContext *node);
+void v4l2_destroy_reader(V4l2NodeContext *node);
+void v4l2_abort_streaming(V4l2NodeContext *node);
 void v4l2_queue_dqbuf_request(BridgeProviderChannel *channel, V4l2NodeContext *node,
                               uint32_t client_fd, const IpcV4l2Buffer *buf);
 

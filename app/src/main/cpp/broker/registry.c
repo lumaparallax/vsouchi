@@ -35,11 +35,12 @@ static void notify_listener_loop(void) {
     }
 }
 
-static void fail_clients_for_provider(uint32_t provider_id) {
+static void fail_clients_for_provider(ProviderContext *target) {
+    if (!target) return;
     pthread_mutex_lock(&g_clients_mutex);
     for (ClientContext *cur = g_clients_head; cur != NULL; cur = cur->next) {
         pthread_mutex_lock(&cur->lock);
-        if (cur->provider && cur->provider->provider_id == provider_id) {
+        if (cur->provider == target) {
             cur->fatal_error = 1;
             cur->response_ready = 1;
             pthread_cond_signal(&cur->cond);
@@ -77,9 +78,11 @@ static void destroy_provider_struct(ProviderContext *p) {
 
 static void destroy_node_struct(VirtualNodeEntry *node) {
     if (!node) return;
-    if (!node->torn_down && node->manager && node->manager->teardown_node) {
-        node->manager->teardown_node(g_base_dir, node);
-        node->torn_down = 1;
+    if (node->state != NODE_STATE_DESTROYED) {
+        __atomic_store_n(&node->state, NODE_STATE_DESTROYED, __ATOMIC_RELEASE);
+        if (node->manager && node->manager->teardown_node) {
+            node->manager->teardown_node(g_base_dir, node);
+        }
     }
     if (node->listen_fd >= 0) {
         close(node->listen_fd);
@@ -129,10 +132,6 @@ void broker_registry_init(const char *base_dir) {
     pthread_mutex_unlock(&g_registry_mutex);
 }
 
-const char *broker_registry_get_base_dir(void) {
-    return g_base_dir;
-}
-
 int broker_create_node_listener(const char *sock_path) {
     if (!sock_path) return -1;
     unlink(sock_path);
@@ -174,7 +173,7 @@ int broker_registry_collect_listeners(struct pollfd *pfds, VirtualNodeEntry **ou
     pthread_mutex_lock(&g_registry_mutex);
     for (int i = 0; i < MAX_BROKER_NODES && count < max_pfds; i++) {
         VirtualNodeEntry *node = g_nodes[i];
-        if (node && node->active && node->listen_fd >= 0) {
+        if (node && broker_node_is_live(node) && node->listen_fd >= 0) {
             if (out_nodes) {
                 node->refcount++;
                 out_nodes[count] = node;
@@ -187,22 +186,6 @@ int broker_registry_collect_listeners(struct pollfd *pfds, VirtualNodeEntry **ou
     }
     pthread_mutex_unlock(&g_registry_mutex);
     return count;
-}
-
-VirtualNodeEntry *broker_registry_retain_by_listen_fd(int listen_fd) {
-    if (listen_fd < 0) return NULL;
-    VirtualNodeEntry *found = NULL;
-    pthread_mutex_lock(&g_registry_mutex);
-    for (int i = 0; i < MAX_BROKER_NODES; i++) {
-        VirtualNodeEntry *node = g_nodes[i];
-        if (node && node->active && node->listen_fd == listen_fd) {
-            node->refcount++;
-            found = node;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_registry_mutex);
-    return found;
 }
 
 ProviderContext *broker_registry_register_provider(uint32_t subsystem_id, uint32_t provider_id,
@@ -265,6 +248,7 @@ ProviderContext *broker_registry_register_provider(uint32_t subsystem_id, uint32
             shutdown(old->stream_fd, SHUT_RDWR);
         }
         pthread_mutex_unlock(&old->tx_mutex);
+        fail_clients_for_provider(old);
         if (old_release) {
             destroy_provider_struct(old);
         }
@@ -296,9 +280,8 @@ void broker_registry_unregister_provider(uint32_t provider_id) {
 
     for (int i = 0; i < MAX_BROKER_NODES; i++) {
         VirtualNodeEntry *node = g_nodes[i];
-        if (node && node->active && node->provider_id == provider_id) {
-            node->active = 0;
-            node->grace_pending = 0;
+        if (node && broker_node_is_live(node) && node->provider_id == provider_id) {
+            __atomic_store_n(&node->state, NODE_STATE_DESTROYED, __ATOMIC_RELEASE);
             teardown_list[teardown_count++] = node;
         }
     }
@@ -311,7 +294,7 @@ void broker_registry_unregister_provider(uint32_t provider_id) {
             shutdown(target->stream_fd, SHUT_RDWR);
         }
         pthread_mutex_unlock(&target->tx_mutex);
-        fail_clients_for_provider(provider_id);
+        fail_clients_for_provider(target);
         if (destroy_prov) {
             destroy_provider_struct(target);
         }
@@ -319,16 +302,7 @@ void broker_registry_unregister_provider(uint32_t provider_id) {
 
     for (int i = 0; i < teardown_count; i++) {
         VirtualNodeEntry *node = teardown_list[i];
-        int do_fs_teardown = 0;
-
-        pthread_mutex_lock(&g_registry_mutex);
-        if (!node->torn_down) {
-            node->torn_down = 1;
-            do_fs_teardown = 1;
-        }
-        pthread_mutex_unlock(&g_registry_mutex);
-
-        if (do_fs_teardown && node->manager && node->manager->teardown_node) {
+        if (node->manager && node->manager->teardown_node) {
             node->manager->teardown_node(g_base_dir, node);
         }
         if (node->listen_fd >= 0) {
@@ -343,17 +317,21 @@ void broker_registry_unregister_provider(uint32_t provider_id) {
     }
 }
 
-int broker_registry_on_provider_disconnect(uint32_t provider_id) {
+int broker_registry_on_provider_disconnect(ProviderContext *provider) {
+    if (!provider) return 0;
+
     ProviderContext *target = NULL;
     int destroy_prov = 0;
+    uint32_t provider_id = 0;
 
     VirtualNodeEntry *grace_nodes[MAX_BROKER_NODES];
     int grace_count = 0;
 
     pthread_mutex_lock(&g_registry_mutex);
     for (int i = 0; i < MAX_BROKER_PROVIDERS; i++) {
-        if (g_providers[i] && g_providers[i]->provider_id == provider_id && g_providers[i]->active) {
+        if (g_providers[i] == provider && g_providers[i]->active) {
             target = g_providers[i];
+            provider_id = target->provider_id;
             g_providers[i] = NULL;
             target->active = 0;
             target->refcount--;
@@ -367,28 +345,24 @@ int broker_registry_on_provider_disconnect(uint32_t provider_id) {
     if (target) {
         for (int i = 0; i < MAX_BROKER_NODES; i++) {
             VirtualNodeEntry *node = g_nodes[i];
-            if (node && node->active && node->provider_id == provider_id) {
-                int already_grace = node->grace_pending;
-                node->grace_pending = 1;
-                if (!already_grace) {
-                    node->refcount++;
-                    grace_nodes[grace_count++] = node;
-                }
+            if (node && node->provider_id == provider_id && node->state == NODE_STATE_ACTIVE) {
+                __atomic_store_n(&node->state, NODE_STATE_GRACE, __ATOMIC_RELEASE);
+                node->refcount++;
+                grace_nodes[grace_count++] = node;
             }
         }
     }
     pthread_mutex_unlock(&g_registry_mutex);
 
-    if (target) {
-        pthread_mutex_lock(&target->tx_mutex);
-        if (target->stream_fd >= 0) {
-            shutdown(target->stream_fd, SHUT_RDWR);
-        }
-        pthread_mutex_unlock(&target->tx_mutex);
-        if (destroy_prov) {
-            destroy_provider_struct(target);
-        }
+    if (!target) {
+        return 0;
     }
+
+    pthread_mutex_lock(&target->tx_mutex);
+    if (target->stream_fd >= 0) {
+        shutdown(target->stream_fd, SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&target->tx_mutex);
 
     for (int i = 0; i < grace_count; i++) {
         VirtualNodeEntry *node = grace_nodes[i];
@@ -398,11 +372,11 @@ int broker_registry_on_provider_disconnect(uint32_t provider_id) {
         broker_registry_release_node(node);
     }
 
-    if (target) {
-        fail_clients_for_provider(provider_id);
-        return 1;
+    fail_clients_for_provider(target);
+    if (destroy_prov) {
+        destroy_provider_struct(target);
     }
-    return 0;
+    return 1;
 }
 
 void broker_registry_on_master_disconnect(void) {
@@ -429,13 +403,10 @@ void broker_registry_on_master_disconnect(void) {
     // Keep registered nodes materialized on disk during transient bridge disconnects
     for (int i = 0; i < MAX_BROKER_NODES; i++) {
         VirtualNodeEntry *node = g_nodes[i];
-        if (node && node->active) {
-            int already_grace = node->grace_pending;
-            node->grace_pending = 1;
-            if (!already_grace) {
-                node->refcount++;
-                grace_nodes[grace_count++] = node;
-            }
+        if (node && node->state == NODE_STATE_ACTIVE) {
+            __atomic_store_n(&node->state, NODE_STATE_GRACE, __ATOMIC_RELEASE);
+            node->refcount++;
+            grace_nodes[grace_count++] = node;
         }
     }
     pthread_mutex_unlock(&g_registry_mutex);
@@ -492,7 +463,7 @@ ProviderContext *broker_registry_retain_node_provider(VirtualNodeEntry *node) {
     if (!node) return NULL;
     ProviderContext *found = NULL;
     pthread_mutex_lock(&g_registry_mutex);
-    if (node->active) {
+    if (broker_node_is_live(node)) {
         uint32_t pid = node->provider_id;
         for (int i = 0; i < MAX_BROKER_PROVIDERS; i++) {
             if (g_providers[i] && g_providers[i]->provider_id == pid && g_providers[i]->active) {
@@ -511,12 +482,12 @@ int broker_registry_wait_for_node_provider(VirtualNodeEntry *node, const struct 
 
     pthread_mutex_lock(&g_registry_mutex);
     while (1) {
-        if (!node->active) {
+        if (!broker_node_is_live(node)) {
             pthread_mutex_unlock(&g_registry_mutex);
             return -ENODEV;
         }
 
-        if (!node->grace_pending) {
+        if (node->state == NODE_STATE_ACTIVE) {
             uint32_t pid = node->provider_id;
             for (int i = 0; i < MAX_BROKER_PROVIDERS; i++) {
                 if (g_providers[i] && g_providers[i]->provider_id == pid && g_providers[i]->active) {
@@ -529,7 +500,7 @@ int broker_registry_wait_for_node_provider(VirtualNodeEntry *node, const struct 
         int rc = pthread_cond_timedwait(&g_registry_cond, &g_registry_mutex, abs_timeout);
         if (rc == ETIMEDOUT) {
             int ready = 0;
-            if (node->active && !node->grace_pending) {
+            if (node->state == NODE_STATE_ACTIVE) {
                 uint32_t pid = node->provider_id;
                 for (int i = 0; i < MAX_BROKER_PROVIDERS; i++) {
                     if (g_providers[i] && g_providers[i]->provider_id == pid && g_providers[i]->active) {
@@ -599,7 +570,7 @@ int broker_registry_register_node(const IpcNodeDesc *desc, const void *meta, uin
     // Reconcile against an existing grace-period node from a prior bridge session if matched
     for (int i = 0; i < MAX_BROKER_NODES; i++) {
         VirtualNodeEntry *existing = g_nodes[i];
-        if (existing && existing->active && existing->grace_pending &&
+        if (existing && existing->state == NODE_STATE_GRACE &&
             existing->subsystem_id == desc->subsystem_id) {
             int match = 0;
             if (desc->bus_info[0] != '\0' && existing->bus_info[0] != '\0') {
@@ -609,7 +580,7 @@ int broker_registry_register_node(const IpcNodeDesc *desc, const void *meta, uin
             }
             if (match) {
                 existing->provider_id = desc->provider_id;
-                existing->grace_pending = 0;
+                __atomic_store_n(&existing->state, NODE_STATE_ACTIVE, __ATOMIC_RELEASE);
                 snprintf(existing->name, sizeof(existing->name), "%s", desc->name);
                 snprintf(existing->bus_info, sizeof(existing->bus_info), "%s", desc->bus_info);
                 memset(existing->meta, 0, sizeof(existing->meta));
@@ -671,9 +642,7 @@ int broker_registry_register_node(const IpcNodeDesc *desc, const void *meta, uin
     node->manager = mgr;
     pthread_mutex_init(&node->lock, NULL);
     node->refcount = 1;
-    node->active = 0;
-    node->grace_pending = 0;
-    node->torn_down = 0;
+    node->state = NODE_STATE_INIT;
 
     g_nodes[free_slot] = node;
     pthread_mutex_unlock(&g_registry_mutex);
@@ -715,7 +684,7 @@ int broker_registry_register_node(const IpcNodeDesc *desc, const void *meta, uin
         return -ENODEV;
     }
 
-    node->active = 1;
+    __atomic_store_n(&node->state, NODE_STATE_ACTIVE, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&g_registry_cond);
     pthread_mutex_unlock(&g_registry_mutex);
 
@@ -726,27 +695,24 @@ int broker_registry_register_node(const IpcNodeDesc *desc, const void *meta, uin
 
 int broker_registry_unregister_node(uint32_t subsystem_id, int node_index) {
     VirtualNodeEntry *target = NULL;
-    int do_fs_teardown = 0;
 
     pthread_mutex_lock(&g_registry_mutex);
     for (int i = 0; i < MAX_BROKER_NODES; i++) {
         VirtualNodeEntry *n = g_nodes[i];
-        if (n && n->active && n->subsystem_id == subsystem_id && n->node_index == node_index) {
-            n->active = 0;
-            n->grace_pending = 0;
-            if (!n->torn_down) {
-                n->torn_down = 1;
-                do_fs_teardown = 1;
-            }
+        if (n && broker_node_is_live(n) && n->subsystem_id == subsystem_id && n->node_index == node_index) {
+            __atomic_store_n(&n->state, NODE_STATE_DESTROYED, __ATOMIC_RELEASE);
             target = n;
             break;
         }
+    }
+    if (target) {
+        pthread_cond_broadcast(&g_registry_cond);
     }
     pthread_mutex_unlock(&g_registry_mutex);
 
     if (!target) return -ENOENT;
 
-    if (do_fs_teardown && target->manager && target->manager->teardown_node) {
+    if (target->manager && target->manager->teardown_node) {
         target->manager->teardown_node(g_base_dir, target);
     }
     if (target->listen_fd >= 0) {
@@ -766,10 +732,9 @@ int broker_registry_prune_stale_nodes(uint32_t subsystem_id, uint32_t provider_i
     pthread_mutex_lock(&g_registry_mutex);
     for (int i = 0; i < MAX_BROKER_NODES; i++) {
         VirtualNodeEntry *n = g_nodes[i];
-        if (n && n->active && n->grace_pending &&
+        if (n && n->state == NODE_STATE_GRACE &&
             n->subsystem_id == subsystem_id && n->provider_id == provider_id) {
-            n->active = 0;
-            n->grace_pending = 0;
+            __atomic_store_n(&n->state, NODE_STATE_DESTROYED, __ATOMIC_RELEASE);
             teardown_list[teardown_count++] = n;
         }
     }
@@ -780,16 +745,7 @@ int broker_registry_prune_stale_nodes(uint32_t subsystem_id, uint32_t provider_i
 
     for (int i = 0; i < teardown_count; i++) {
         VirtualNodeEntry *node = teardown_list[i];
-        int do_fs_teardown = 0;
-
-        pthread_mutex_lock(&g_registry_mutex);
-        if (!node->torn_down) {
-            node->torn_down = 1;
-            do_fs_teardown = 1;
-        }
-        pthread_mutex_unlock(&g_registry_mutex);
-
-        if (do_fs_teardown && node->manager && node->manager->teardown_node) {
+        if (node->manager && node->manager->teardown_node) {
             node->manager->teardown_node(g_base_dir, node);
         }
         if (node->listen_fd >= 0) {
@@ -810,7 +766,7 @@ VirtualNodeEntry *broker_registry_retain_node(uint32_t subsystem_id, int node_in
     pthread_mutex_lock(&g_registry_mutex);
     for (int i = 0; i < MAX_BROKER_NODES; i++) {
         VirtualNodeEntry *n = g_nodes[i];
-        if (n && n->active && n->subsystem_id == subsystem_id && n->node_index == node_index) {
+        if (n && broker_node_is_live(n) && n->subsystem_id == subsystem_id && n->node_index == node_index) {
             n->refcount++;
             found = n;
             break;
@@ -859,12 +815,9 @@ void broker_registry_teardown_all(void) {
     }
 }
 
-int broker_send_to_provider(uint32_t provider_id, const IpcOutboundHeader *hdr,
-                            const void *payload, size_t payload_len) {
-    if (!hdr) return -EINVAL;
-
-    ProviderContext *p = broker_registry_retain_provider(provider_id);
-    if (!p) return -ENODEV;
+int broker_send_to_provider_ctx(ProviderContext *p, const IpcOutboundHeader *hdr,
+                                const void *payload, size_t payload_len) {
+    if (!p || !hdr) return -EINVAL;
 
     int rc = 0;
     pthread_mutex_lock(&p->tx_mutex);
@@ -885,7 +838,17 @@ int broker_send_to_provider(uint32_t provider_id, const IpcOutboundHeader *hdr,
         }
     }
     pthread_mutex_unlock(&p->tx_mutex);
+    return rc;
+}
 
+int broker_send_to_provider(uint32_t provider_id, const IpcOutboundHeader *hdr,
+                            const void *payload, size_t payload_len) {
+    if (!hdr) return -EINVAL;
+
+    ProviderContext *p = broker_registry_retain_provider(provider_id);
+    if (!p) return -ENODEV;
+
+    int rc = broker_send_to_provider_ctx(p, hdr, payload, payload_len);
     broker_registry_release_provider(p);
     return rc;
 }

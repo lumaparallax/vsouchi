@@ -31,17 +31,12 @@ int v4l2_handle_command(BridgeProviderChannel *channel, V4l2NodeContext *node,
                         const IpcOutboundHeader *hdr, const void *payload,
                         uint32_t kernel_version);
 
-void v4l2_start_worker(void);
-void v4l2_stop_worker(void);
 void v4l2_cleanup(void);
 
-int v4l2_get_width(const V4l2NodeContext *node);
-int v4l2_get_height(const V4l2NodeContext *node);
 int v4l2_get_sensor_width(const V4l2NodeContext *node);
 int v4l2_get_sensor_height(const V4l2NodeContext *node);
 int v4l2_get_fps(const V4l2NodeContext *node);
 int v4l2_get_android_format(const V4l2NodeContext *node);
-uint32_t v4l2_get_current_format(const V4l2NodeContext *node);
 
 void* v4l2_get_buffer_ptr(V4l2NodeContext *node, int index);
 void v4l2_set_buffer_bytesused(V4l2NodeContext *node, int index, uint32_t size);

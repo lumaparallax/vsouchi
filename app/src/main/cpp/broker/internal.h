@@ -58,6 +58,13 @@ struct ProviderContext {
     int active;
 };
 
+typedef enum {
+    NODE_STATE_INIT = 0,
+    NODE_STATE_ACTIVE,
+    NODE_STATE_GRACE,
+    NODE_STATE_DESTROYED
+} VirtualNodeState;
+
 struct VirtualNodeEntry {
     uint32_t subsystem_id;
     int node_index;
@@ -73,10 +80,14 @@ struct VirtualNodeEntry {
 
     pthread_mutex_t lock;
     int refcount;
-    int active;
-    int grace_pending;
-    int torn_down;
+    VirtualNodeState state;
 };
+
+static inline int broker_node_is_live(const VirtualNodeEntry *node) {
+    if (!node) return 0;
+    VirtualNodeState st = __atomic_load_n(&node->state, __ATOMIC_ACQUIRE);
+    return (st == NODE_STATE_ACTIVE || st == NODE_STATE_GRACE);
+}
 
 struct BrokerSubsystemManager {
     uint32_t subsystem_id;
@@ -117,18 +128,16 @@ const BrokerSubsystemManager *broker_get_manager(uint32_t subsystem_id);
 
 // Dynamic provider & virtual node registry
 void broker_registry_init(const char *base_dir);
-const char *broker_registry_get_base_dir(void);
 int broker_create_node_listener(const char *sock_path);
 
 int broker_registry_get_wake_fd(void);
 void broker_registry_drain_wake_fd(void);
 int broker_registry_collect_listeners(struct pollfd *pfds, VirtualNodeEntry **out_nodes, int max_pfds);
-VirtualNodeEntry *broker_registry_retain_by_listen_fd(int listen_fd);
 
 ProviderContext *broker_registry_register_provider(uint32_t subsystem_id, uint32_t provider_id,
                                                    const char *name, int stream_fd);
 void broker_registry_unregister_provider(uint32_t provider_id);
-int broker_registry_on_provider_disconnect(uint32_t provider_id);
+int broker_registry_on_provider_disconnect(ProviderContext *provider);
 void broker_registry_on_master_disconnect(void);
 ProviderContext *broker_registry_retain_provider(uint32_t provider_id);
 ProviderContext *broker_registry_retain_node_provider(VirtualNodeEntry *node);
@@ -143,6 +152,8 @@ VirtualNodeEntry *broker_registry_retain_node(uint32_t subsystem_id, int node_in
 void broker_registry_release_node(VirtualNodeEntry *node);
 void broker_registry_teardown_all(void);
 
+int broker_send_to_provider_ctx(ProviderContext *provider, const IpcOutboundHeader *hdr,
+                                const void *payload, size_t payload_len);
 int broker_send_to_provider(uint32_t provider_id, const IpcOutboundHeader *hdr,
                             const void *payload, size_t payload_len);
 

@@ -32,6 +32,9 @@ pthread_mutex_t g_master_tx_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_master_cond = PTHREAD_COND_INITIALIZER;
 
 static int g_lock_fd = -1;
+static volatile sig_atomic_t g_shutdown_requested = 0;
+static volatile sig_atomic_t g_signal_wake_fd = -1;
+static char g_pid_path[VSOUCHI_PATH_MAX];
 static JavaVM *g_jvm = NULL;
 static jclass g_daemon_entry_class = NULL;
 static jmethodID g_request_wake_mid = NULL;
@@ -292,7 +295,7 @@ static void* provider_router_thread_func(void* arg) {
         pthread_mutex_unlock(&g_clients_mutex);
     }
 
-    if (broker_registry_on_provider_disconnect(provider_id)) {
+    if (broker_registry_on_provider_disconnect(provider)) {
         printf("[Broker] Provider %u (subsystem %u) stream lost. Preserving nodes for grace reconnect.\n",
                provider_id, subsystem_id);
         IpcProviderDesc reset_desc;
@@ -511,26 +514,15 @@ master_died:
 
 static void daemon_signal_handler(int sig) {
     (void)sig;
-    const char* base_dir = vsouchi_get_vdev_path();
-
-    if (g_master_bridge_fd >= 0) {
-        close(g_master_bridge_fd);
-        g_master_bridge_fd = -1;
+    int saved_errno = errno;
+    g_shutdown_requested = 1;
+    int wake_fd = (int)g_signal_wake_fd;
+    if (wake_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t ignored = write(wake_fd, &one, sizeof(one));
+        (void)ignored;
     }
-
-    broker_registry_teardown_all();
-
-    char path[VSOUCHI_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/vsouchi.pid", base_dir);
-    unlink(path);
-
-    if (g_lock_fd >= 0) {
-        flock(g_lock_fd, LOCK_UN);
-        close(g_lock_fd);
-        g_lock_fd = -1;
-    }
-
-    _exit(0);
+    errno = saved_errno;
 }
 
 JNIEXPORT jint JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_nativeGetUds(JNIEnv *env, jclass clazz) {
@@ -581,7 +573,7 @@ static int get_max_clients_limit(void) {
 static void accept_on_listener(VirtualNodeEntry *node, int max_clients) {
     if (!node) return;
 
-    while (node->active && node->listen_fd >= 0) {
+    while (broker_node_is_live(node) && node->listen_fd >= 0) {
         int new_fd = accept(node->listen_fd, NULL, NULL);
         if (new_fd < 0) {
             if (errno == EINTR) continue;
@@ -661,22 +653,28 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
         _exit(1);
     }
 
-    char pid_path[VSOUCHI_PATH_MAX];
-    snprintf(pid_path, sizeof(pid_path), "%s/vsouchi.pid", base_dir);
-    FILE *pf = fopen(pid_path, "w");
+    snprintf(g_pid_path, sizeof(g_pid_path), "%s/vsouchi.pid", base_dir);
+    FILE *pf = fopen(g_pid_path, "w");
     if (pf) {
         fprintf(pf, "%d\n", getpid());
         fclose(pf);
     }
 
-    signal(SIGTERM, daemon_signal_handler);
-    signal(SIGINT, daemon_signal_handler);
-    signal(SIGHUP, daemon_signal_handler);
-
     setvbuf(stdout, NULL, _IOLBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
     broker_registry_init(base_dir);
+    g_shutdown_requested = 0;
+    g_signal_wake_fd = (sig_atomic_t)broker_registry_get_wake_fd();
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = daemon_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // Leave SA_RESTART clear so poll() returns promptly on signal
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
 
     printf("[vSouchi] Daemon started (PID %d). Waiting passively for Bridge registration...\n", getpid());
     fflush(stdout);
@@ -685,7 +683,7 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
     struct pollfd pfds[MAX_BROKER_NODES + 1];
     VirtualNodeEntry *retained_nodes[MAX_BROKER_NODES];
 
-    while (1) {
+    while (!g_shutdown_requested) {
         int wake_fd = broker_registry_get_wake_fd();
         pfds[0].fd = wake_fd;
         pfds[0].events = POLLIN;
@@ -699,12 +697,22 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
             for (int i = 0; i < listener_count; i++) {
                 broker_registry_release_node(retained_nodes[i]);
             }
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                if (g_shutdown_requested) break;
+                continue;
+            }
             break;
         }
 
         if (pfds[0].revents & POLLIN) {
             broker_registry_drain_wake_fd();
+        }
+
+        if (g_shutdown_requested) {
+            for (int i = 0; i < listener_count; i++) {
+                broker_registry_release_node(retained_nodes[i]);
+            }
+            break;
         }
 
         for (int i = 0; i < listener_count; i++) {
@@ -715,5 +723,26 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_DaemonEntry_start(JNI
         }
     }
 
+    pthread_mutex_lock(&g_master_tx_mutex);
+    if (g_master_bridge_fd >= 0) {
+        close(g_master_bridge_fd);
+        g_master_bridge_fd = -1;
+    }
+    pthread_mutex_unlock(&g_master_tx_mutex);
+
     broker_registry_teardown_all();
+
+    if (g_pid_path[0] != '\0') {
+        unlink(g_pid_path);
+    }
+
+    if (g_lock_fd >= 0) {
+        flock(g_lock_fd, LOCK_UN);
+        close(g_lock_fd);
+        g_lock_fd = -1;
+    }
+
+    if (g_shutdown_requested) {
+        _exit(0);
+    }
 }

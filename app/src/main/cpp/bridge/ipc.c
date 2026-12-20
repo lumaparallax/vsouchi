@@ -81,13 +81,6 @@ static int send_iov_with_fds(int socket, const struct iovec *iov, int iov_cnt,
     return 0;
 }
 
-int send_single_fd(int socket, int fd_to_send) {
-    char m_buf[1] = {'F'};
-    struct iovec io = { .iov_base = m_buf, .iov_len = 1 };
-    int rc = send_iov_with_fds(socket, &io, 1, &fd_to_send, 1);
-    return (rc == 0) ? 1 : -1;
-}
-
 int send_ctrl_msg_with_fd(int socket, const IpcCtrlHeader *hdr,
                           const void *payload, uint32_t payload_size,
                           int fd_to_send) {

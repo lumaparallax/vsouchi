@@ -28,10 +28,6 @@ public class CameraHardwareManager {
         this.cameraEngine = cameraEngine;
     }
 
-    public CameraHardwareManager(Context context, V4l2Bridge bridge) {
-        this(context, bridge, null);
-    }
-
     private String resolveCameraRole(CameraCharacteristics chars, Integer facing) {
         if (facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT) {
             return "Front Selfie";

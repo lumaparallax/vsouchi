@@ -76,7 +76,6 @@ int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struc
     if (exceptfds) {
         for (int fd = 0; fd < nfds && fd < 1024; fd++) {
             if (FD_ISSET(fd, exceptfds) && g_vsouchi_fds[fd]) {
-                has_vsouchi_except = 1;
                 FD_CLR(fd, exceptfds);
             }
         }

@@ -22,6 +22,7 @@ public class V4l2Bridge implements SubsystemBridge {
     public native Surface nativeCreateImageReader(int nodeIndex, int width, int height, int format, int maxImages);
     public native void nativeDestroyImageReader(int nodeIndex);
     public native void nativePruneStaleNodes();
+    public native void nativeOnCameraStopped(int nodeIndex);
 
     private CameraEngine cameraEngine;
     private CameraHardwareManager hardwareManager;
@@ -56,10 +57,6 @@ public class V4l2Bridge implements SubsystemBridge {
         if (cameraEngine != null) {
             cameraEngine.destroyAll();
         }
-    }
-
-    public void setCameraEngine(CameraEngine engine) {
-        this.cameraEngine = engine;
     }
 
     public void setForceConcurrentOverride(boolean override) {

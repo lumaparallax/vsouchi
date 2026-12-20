@@ -21,11 +21,15 @@
 #include "vsouchi_ipc.h"
 #include "vsouchi_v4l2.h"
 
+typedef enum {
+    V4L2_NODE_IDLE = 0,
+    V4L2_NODE_WARM_IDLE,
+    V4L2_NODE_STREAMING
+} V4l2NodePhase;
+
 typedef struct {
     int stream_owner_fd;
-    int reqbufs_pending;
-    int is_streaming;
-    int hardware_warm;
+    V4l2NodePhase phase;
     enum v4l2_priority current_prio;
     int prio_owner_fd;
 
@@ -84,7 +88,7 @@ static void* v4l2_watchdog_thread_func(void* arg) {
     V4l2NodeState *state = (V4l2NodeState *)node->manager_state;
 
     pthread_mutex_lock(&state->lock);
-    while (state->watchdog_pending && node->active) {
+    while (state->watchdog_pending && broker_node_is_live(node)) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += 500000000L;
@@ -99,14 +103,14 @@ static void* v4l2_watchdog_thread_func(void* arg) {
         }
     }
 
-    int should_teardown = (state->watchdog_pending && node->active);
+    int should_teardown = (state->watchdog_pending && broker_node_is_live(node));
     uint32_t provider_id = node->provider_id;
     int node_index = node->node_index;
 
     state->watchdog_pending = 0;
     state->watchdog_running = 0;
-    if (should_teardown) {
-        state->hardware_warm = 0;
+    if (should_teardown && state->phase == V4L2_NODE_WARM_IDLE) {
+        state->phase = V4L2_NODE_IDLE;
     }
     pthread_mutex_unlock(&state->lock);
 
@@ -296,9 +300,7 @@ static int v4l2_init_node_state(VirtualNodeEntry *node) {
     if (!state) return -1;
 
     state->stream_owner_fd = -1;
-    state->reqbufs_pending = 0;
-    state->is_streaming = 0;
-    state->hardware_warm = 0;
+    state->phase = V4L2_NODE_IDLE;
     state->current_prio = V4L2_PRIORITY_DEFAULT;
     state->prio_owner_fd = -1;
     state->watchdog_pending = 0;
@@ -340,8 +342,10 @@ static int v4l2_handle_command(ClientContext *ctx, VirtualNodeEntry *node, uint3
     }
 
     V4l2NodeState *state = (V4l2NodeState *)node->manager_state;
-    int reclaim_was_streaming = 0;
     int need_spawn_watchdog = 0;
+
+    /* Retain provider before state->lock to preserve g_registry_mutex -> state->lock ordering */
+    ProviderContext *prov = broker_registry_retain_node_provider(node);
 
     pthread_mutex_lock(&state->lock);
 
@@ -355,23 +359,8 @@ static int v4l2_handle_command(ClientContext *ctx, VirtualNodeEntry *node, uint3
         is_client_fd_disconnected(state->stream_owner_fd)) {
         printf("[Broker/V4L2] video%d: Reclaiming stream ownership from disconnected FD %d.\n",
                node->node_index, state->stream_owner_fd);
-        reclaim_was_streaming = state->is_streaming;
-        state->stream_owner_fd = -1;
-        state->reqbufs_pending = 0;
-        state->is_streaming = 0;
-        if (state->hardware_warm) {
-            state->watchdog_pending = 1;
-            if (!state->watchdog_running) {
-                state->watchdog_running = 1;
-                need_spawn_watchdog = 1;
-            }
-        }
-    }
 
-    if (reclaim_was_streaming || need_spawn_watchdog) {
-        pthread_mutex_unlock(&state->lock);
-
-        if (reclaim_was_streaming) {
+        if (state->phase == V4L2_NODE_STREAMING && prov) {
             IpcOutboundHeader hdr = {
                 .subsystem_id = SUBSYSTEM_ID_V4L2,
                 .node_index   = (uint32_t)node->node_index,
@@ -380,13 +369,29 @@ static int v4l2_handle_command(ClientContext *ctx, VirtualNodeEntry *node, uint3
                 .payload_size = sizeof(int)
             };
             int buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            broker_send_to_provider(node->provider_id, &hdr, &buf_type, sizeof(buf_type));
+            broker_send_to_provider_ctx(prov, &hdr, &buf_type, sizeof(buf_type));
         }
 
+        state->stream_owner_fd = -1;
+        if (state->phase != V4L2_NODE_IDLE) {
+            state->phase = V4L2_NODE_WARM_IDLE;
+            state->watchdog_pending = 1;
+            if (!state->watchdog_running) {
+                state->watchdog_running = 1;
+                need_spawn_watchdog = 1;
+            }
+        }
+    }
+
+    if (prov || need_spawn_watchdog) {
+        pthread_mutex_unlock(&state->lock);
+        if (prov) {
+            broker_registry_release_provider(prov);
+            prov = NULL;
+        }
         if (need_spawn_watchdog) {
             spawn_lazy_watchdog(node, state);
         }
-
         pthread_mutex_lock(&state->lock);
     }
 
@@ -437,7 +442,7 @@ static int v4l2_handle_command(ClientContext *ctx, VirtualNodeEntry *node, uint3
     }
 
     if (cmd == CMD_POLL) {
-        int32_t streaming = state->is_streaming;
+        int32_t streaming = (state->phase == V4L2_NODE_STREAMING) ? 1 : 0;
         pthread_mutex_unlock(&state->lock);
         send_local_reply(ctx->client_fd, 0, &streaming, sizeof(int32_t));
         return 1;
@@ -477,21 +482,12 @@ static int v4l2_handle_command(ClientContext *ctx, VirtualNodeEntry *node, uint3
                 memcpy(&req, payload, sizeof(req));
                 if (req.count > 0) {
                     state->stream_owner_fd = ctx->client_fd;
-                    state->reqbufs_pending = 1;
                 }
             }
-        } else if (cmd == CMD_REQBUFS) {
-            if (!payload || payload_len < sizeof(IpcV4l2ReqBufs)) {
-                pthread_mutex_unlock(&state->lock);
-                send_local_reply(ctx->client_fd, -EINVAL, NULL, 0);
-                return -EINVAL;
-            }
-
-            IpcV4l2ReqBufs req;
-            memcpy(&req, payload, sizeof(req));
-            if (req.count > 0) {
-                state->reqbufs_pending = 1;
-            }
+        } else if (cmd == CMD_REQBUFS && (!payload || payload_len < sizeof(IpcV4l2ReqBufs))) {
+            pthread_mutex_unlock(&state->lock);
+            send_local_reply(ctx->client_fd, -EINVAL, NULL, 0);
+            return -EINVAL;
         }
     }
 
@@ -511,14 +507,12 @@ static void v4l2_on_bridge_reply(ClientContext *ctx, VirtualNodeEntry *node, uin
     pthread_mutex_lock(&state->lock);
 
     if (cmd == CMD_REQBUFS) {
-        if (state->stream_owner_fd == ctx->client_fd) {
-            state->reqbufs_pending = 0;
-        }
-
         if (resp_status != 0) {
             if (state->stream_owner_fd == ctx->client_fd) {
                 state->stream_owner_fd = -1;
-                state->is_streaming = 0;
+                if (state->phase == V4L2_NODE_STREAMING) {
+                    state->phase = V4L2_NODE_WARM_IDLE;
+                }
             }
             pthread_mutex_unlock(&state->lock);
             return;
@@ -533,18 +527,24 @@ static void v4l2_on_bridge_reply(ClientContext *ctx, VirtualNodeEntry *node, uin
                 }
                 printf("[Broker/V4L2] video%d: Shim %d acquired stream ownership (%u buffers).\n",
                        node->node_index, ctx->client_fd, resp.count);
-                state->hardware_warm = 1;
+                if (state->phase == V4L2_NODE_IDLE) {
+                    state->phase = V4L2_NODE_WARM_IDLE;
+                }
                 if (state->watchdog_pending) {
                     state->watchdog_pending = 0;
                     pthread_cond_signal(&state->watchdog_cond);
                 }
             } else if (state->stream_owner_fd == ctx->client_fd) {
                 state->stream_owner_fd = -1;
-                state->is_streaming = 0;
+                if (state->phase == V4L2_NODE_STREAMING) {
+                    state->phase = V4L2_NODE_WARM_IDLE;
+                }
             }
         } else if (state->stream_owner_fd == ctx->client_fd) {
             state->stream_owner_fd = -1;
-            state->is_streaming = 0;
+            if (state->phase == V4L2_NODE_STREAMING) {
+                state->phase = V4L2_NODE_WARM_IDLE;
+            }
         }
 
         pthread_mutex_unlock(&state->lock);
@@ -558,12 +558,11 @@ static void v4l2_on_bridge_reply(ClientContext *ctx, VirtualNodeEntry *node, uin
 
     if (cmd == CMD_STREAMON) {
         if (state->stream_owner_fd == ctx->client_fd) {
-            state->is_streaming = 1;
-            state->hardware_warm = 1;
+            state->phase = V4L2_NODE_STREAMING;
         }
     } else if (cmd == CMD_STREAMOFF) {
-        if (state->stream_owner_fd == ctx->client_fd) {
-            state->is_streaming = 0;
+        if (state->stream_owner_fd == ctx->client_fd && state->phase == V4L2_NODE_STREAMING) {
+            state->phase = V4L2_NODE_WARM_IDLE;
         }
     }
 
@@ -574,8 +573,10 @@ static void v4l2_handle_disconnect(ClientContext *ctx, VirtualNodeEntry *node) {
     if (!ctx || !node || !node->manager_state) return;
 
     V4l2NodeState *state = (V4l2NodeState *)node->manager_state;
-    int was_streaming = 0;
     int need_spawn_watchdog = 0;
+
+    /* Retain provider before state->lock to preserve g_registry_mutex -> state->lock ordering */
+    ProviderContext *prov = broker_registry_retain_node_provider(node);
 
     pthread_mutex_lock(&state->lock);
 
@@ -585,11 +586,21 @@ static void v4l2_handle_disconnect(ClientContext *ctx, VirtualNodeEntry *node) {
     }
 
     if (state->stream_owner_fd == ctx->client_fd) {
-        was_streaming = state->is_streaming;
+        if (state->phase == V4L2_NODE_STREAMING && prov) {
+            IpcOutboundHeader hdr = {
+                .subsystem_id = SUBSYSTEM_ID_V4L2,
+                .node_index   = (uint32_t)node->node_index,
+                .client_fd    = 0,
+                .cmd          = CMD_STREAMOFF,
+                .payload_size = sizeof(int)
+            };
+            int buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            broker_send_to_provider_ctx(prov, &hdr, &buf_type, sizeof(buf_type));
+        }
+
         state->stream_owner_fd = -1;
-        state->reqbufs_pending = 0;
-        state->is_streaming = 0;
-        if (state->hardware_warm) {
+        if (state->phase != V4L2_NODE_IDLE) {
+            state->phase = V4L2_NODE_WARM_IDLE;
             printf("[Broker/V4L2] video%d: Stream owner (FD %d) exited. Starting 500ms teardown watchdog.\n",
                    node->node_index, ctx->client_fd);
             state->watchdog_pending = 1;
@@ -602,16 +613,8 @@ static void v4l2_handle_disconnect(ClientContext *ctx, VirtualNodeEntry *node) {
 
     pthread_mutex_unlock(&state->lock);
 
-    if (was_streaming) {
-        IpcOutboundHeader hdr = {
-            .subsystem_id = SUBSYSTEM_ID_V4L2,
-            .node_index   = (uint32_t)node->node_index,
-            .client_fd    = 0,
-            .cmd          = CMD_STREAMOFF,
-            .payload_size = sizeof(int)
-        };
-        int buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        broker_send_to_provider(node->provider_id, &hdr, &buf_type, sizeof(buf_type));
+    if (prov) {
+        broker_registry_release_provider(prov);
     }
 
     if (need_spawn_watchdog) {
@@ -625,9 +628,7 @@ static void v4l2_on_provider_disconnect(VirtualNodeEntry *node) {
     V4l2NodeState *state = (V4l2NodeState *)node->manager_state;
     pthread_mutex_lock(&state->lock);
     state->stream_owner_fd = -1;
-    state->reqbufs_pending = 0;
-    state->is_streaming = 0;
-    state->hardware_warm = 0;
+    state->phase = V4L2_NODE_IDLE;
     if (state->watchdog_pending) {
         state->watchdog_pending = 0;
         pthread_cond_signal(&state->watchdog_cond);

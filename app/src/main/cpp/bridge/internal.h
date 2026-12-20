@@ -57,6 +57,7 @@ void bridge_subsystems_cleanup(JNIEnv *env, jobject thiz);
 BridgeProviderChannel *bridge_register_provider(uint32_t subsystem_id, uint32_t provider_id,
                                                 const char *name, const BridgeProviderOps *ops,
                                                 void *user_data);
+// Drops only the registry reference (and invokes ops->cleanup); caller must still release its own ref.
 void bridge_unregister_provider(BridgeProviderChannel *channel);
 void bridge_channel_retain(BridgeProviderChannel *channel);
 void bridge_channel_release(BridgeProviderChannel *channel);

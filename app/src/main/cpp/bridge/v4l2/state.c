@@ -50,24 +50,6 @@ V4l2NodeContext g_v4l2_nodes[MAX_V4L2_NODES];
 static int g_nodes_initialized = 0;
 static pthread_mutex_t g_v4l2_registry_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-typedef struct {
-    BridgeProviderChannel *channel;
-    V4l2NodeContext *node;
-    uint32_t client_fd;
-    IpcV4l2Buffer buf;
-} DqbufArgs;
-
-#define DQ_QUEUE_SIZE 32
-static DqbufArgs g_dq_queue[DQ_QUEUE_SIZE];
-static int g_dq_head = 0;
-static int g_dq_tail = 0;
-static int g_dq_count = 0;
-
-static pthread_mutex_t g_dq_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_dq_cond = PTHREAD_COND_INITIALIZER;
-static pthread_t g_worker_tid;
-static volatile int g_worker_running = 0;
-
 static void ensure_nodes_initialized(void) {
     pthread_mutex_lock(&g_v4l2_registry_mutex);
     if (!g_nodes_initialized) {
@@ -81,11 +63,19 @@ static void ensure_nodes_initialized(void) {
                 n->buffer_fds[b] = -1;
             }
             pthread_mutex_init(&n->mutex, NULL);
-            pthread_cond_init(&n->cond, NULL);
+
+            pthread_condattr_t cond_attr;
+            pthread_condattr_init(&cond_attr);
+            pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC);
+            pthread_cond_init(&n->cond, &cond_attr);
+            pthread_condattr_destroy(&cond_attr);
+
             pthread_cond_init(&n->write_done_cond, NULL);
             pthread_mutex_init(&n->reader_mutex, NULL);
             pthread_mutex_init(&n->work_mutex, NULL);
             pthread_cond_init(&n->work_cond, NULL);
+            pthread_mutex_init(&n->dq_mutex, NULL);
+            pthread_cond_init(&n->dq_cond, NULL);
         }
         g_nodes_initialized = 1;
     }
@@ -181,7 +171,7 @@ static void* node_fifo_worker_func(void* arg) {
         int signal = v4l2_handle_command(item.channel, node, &item.hdr,
                                          (item.hdr.payload_size > 0) ? item.payload : NULL,
                                          item.kernel_version);
-        if (signal > 0 && signal != 1) {
+        if (signal > 0) {
             v4l2_jni_notify_signal(node, signal);
         }
 
@@ -192,13 +182,16 @@ static void* node_fifo_worker_func(void* arg) {
 }
 
 static void stop_node_worker(V4l2NodeContext *node) {
-    pthread_t tid;
-    int need_join = 0;
+    pthread_t work_tid;
+    pthread_t dq_tid;
+    int join_work = 0;
+    int join_dq = 0;
 
     pthread_mutex_lock(&node->work_mutex);
-    while (node->work_stopping) {
+    while (__atomic_load_n(&node->work_stopping, __ATOMIC_ACQUIRE)) {
         pthread_cond_wait(&node->work_cond, &node->work_mutex);
     }
+    __atomic_store_n(&node->work_stopping, 1, __ATOMIC_RELEASE);
     while (node->work_count > 0) {
         V4l2WorkItem item = node->work_queue[node->work_head];
         node->work_head = (node->work_head + 1) % NODE_WORK_QUEUE_SIZE;
@@ -206,25 +199,53 @@ static void stop_node_worker(V4l2NodeContext *node) {
         bridge_channel_release(item.channel);
     }
     if (node->work_running) {
-        node->work_stopping = 1;
         pthread_cond_broadcast(&node->work_cond);
-        tid = node->work_tid;
-        need_join = 1;
+        work_tid = node->work_tid;
+        join_work = 1;
     }
     pthread_mutex_unlock(&node->work_mutex);
 
-    if (need_join) {
-        pthread_join(tid, NULL);
+    pthread_mutex_lock(&node->mutex);
+    pthread_cond_broadcast(&node->cond);
+    pthread_mutex_unlock(&node->mutex);
 
-        pthread_mutex_lock(&node->work_mutex);
-        node->work_running = 0;
-        node->work_stopping = 0;
-        node->work_head = 0;
-        node->work_tail = 0;
-        node->work_count = 0;
-        pthread_cond_broadcast(&node->work_cond);
-        pthread_mutex_unlock(&node->work_mutex);
+    pthread_mutex_lock(&node->dq_mutex);
+    while (node->dq_count > 0) {
+        V4l2DqbufItem item = node->dq_queue[node->dq_head];
+        node->dq_head = (node->dq_head + 1) % NODE_DQ_QUEUE_SIZE;
+        node->dq_count--;
+        bridge_channel_release(item.channel);
     }
+    if (node->dq_running) {
+        pthread_cond_broadcast(&node->dq_cond);
+        dq_tid = node->dq_tid;
+        join_dq = 1;
+    }
+    pthread_mutex_unlock(&node->dq_mutex);
+
+    if (join_work) {
+        pthread_join(work_tid, NULL);
+    }
+    if (join_dq) {
+        pthread_join(dq_tid, NULL);
+    }
+
+    pthread_mutex_lock(&node->dq_mutex);
+    node->dq_running = 0;
+    node->dq_head = 0;
+    node->dq_tail = 0;
+    node->dq_count = 0;
+    pthread_cond_broadcast(&node->dq_cond);
+    pthread_mutex_unlock(&node->dq_mutex);
+
+    pthread_mutex_lock(&node->work_mutex);
+    node->work_running = 0;
+    node->work_head = 0;
+    node->work_tail = 0;
+    node->work_count = 0;
+    __atomic_store_n(&node->work_stopping, 0, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&node->work_cond);
+    pthread_mutex_unlock(&node->work_mutex);
 }
 
 void v4l2_stop_all_node_workers(void) {
@@ -242,7 +263,7 @@ int v4l2_enqueue_node_work(BridgeProviderChannel *channel, V4l2NodeContext *node
     bridge_channel_retain(channel);
 
     pthread_mutex_lock(&node->work_mutex);
-    if (!node->in_use || node->work_stopping) {
+    if (!node->in_use || __atomic_load_n(&node->work_stopping, __ATOMIC_ACQUIRE)) {
         pthread_mutex_unlock(&node->work_mutex);
         bridge_channel_release(channel);
         return -ENODEV;
@@ -478,8 +499,6 @@ int v4l2_add_camera(int index, const char* name, const char* id,
 }
 
 int v4l2_get_android_format(const V4l2NodeContext *node) { return node ? node->current_android_format : 35; }
-int v4l2_get_width(const V4l2NodeContext *node) { return node ? (int)node->current_width : 0; }
-int v4l2_get_height(const V4l2NodeContext *node) { return node ? (int)node->current_height : 0; }
 int v4l2_get_sensor_width(const V4l2NodeContext *node) {
     if (!node) return 0;
     return is_node_rotated_90_270(node) ? (int)node->current_height : (int)node->current_width;
@@ -488,7 +507,6 @@ int v4l2_get_sensor_height(const V4l2NodeContext *node) {
     if (!node) return 0;
     return is_node_rotated_90_270(node) ? (int)node->current_width : (int)node->current_height;
 }
-uint32_t v4l2_get_current_format(const V4l2NodeContext *node) { return node ? node->current_format : 0; }
 int v4l2_get_fps(const V4l2NodeContext *node) { return node ? (int)node->current_fps : 30; }
 
 void v4l2_free_buffers(V4l2NodeContext *node) {
@@ -534,6 +552,24 @@ void v4l2_free_buffers(V4l2NodeContext *node) {
     pthread_mutex_unlock(&node->mutex);
 }
 
+void v4l2_abort_streaming(V4l2NodeContext *node) {
+    if (!node) return;
+    pthread_mutex_lock(&node->mutex);
+    node->is_streaming = 0;
+    for (uint32_t i = 0; i < node->buffer_count; i++) {
+        if (node->buffer_state[i] != 3) {
+            node->buffer_state[i] = 0;
+        }
+    }
+    if (node->event_fd >= 0) {
+        uint64_t wake_val = 1;
+        ssize_t ignored = write(node->event_fd, &wake_val, sizeof(wake_val));
+        (void)ignored;
+    }
+    pthread_cond_broadcast(&node->cond);
+    pthread_mutex_unlock(&node->mutex);
+}
+
 void v4l2_cleanup(void) {
     ensure_nodes_initialized();
     for (int i = 0; i < MAX_V4L2_NODES; i++) {
@@ -543,32 +579,39 @@ void v4l2_cleanup(void) {
         pthread_cond_broadcast(&node->cond);
         pthread_mutex_unlock(&node->mutex);
 
+        /* Destroy ImageReader outside node->mutex so in-flight callbacks finish before unmapping */
+        v4l2_destroy_reader(node);
         v4l2_free_buffers(node);
     }
 }
 
-static void* persistent_dqbuf_worker(void* arg) {
-    (void)arg;
+static void* node_dqbuf_worker_func(void* arg) {
+    V4l2NodeContext *node = (V4l2NodeContext *)arg;
+
     while (1) {
-        pthread_mutex_lock(&g_dq_mutex);
-        while (g_dq_count == 0 && g_worker_running) {
-            pthread_cond_wait(&g_dq_cond, &g_dq_mutex);
+        pthread_mutex_lock(&node->dq_mutex);
+        while (node->dq_count == 0 && !__atomic_load_n(&node->work_stopping, __ATOMIC_ACQUIRE)) {
+            pthread_cond_wait(&node->dq_cond, &node->dq_mutex);
         }
 
-        if (!g_worker_running && g_dq_count == 0) {
-            pthread_mutex_unlock(&g_dq_mutex);
+        if (__atomic_load_n(&node->work_stopping, __ATOMIC_ACQUIRE) && node->dq_count == 0) {
+            pthread_mutex_unlock(&node->dq_mutex);
             break;
         }
 
-        DqbufArgs req = g_dq_queue[g_dq_head];
-        g_dq_head = (g_dq_head + 1) % DQ_QUEUE_SIZE;
-        g_dq_count--;
-        pthread_mutex_unlock(&g_dq_mutex);
+        V4l2DqbufItem item = node->dq_queue[node->dq_head];
+        node->dq_head = (node->dq_head + 1) % NODE_DQ_QUEUE_SIZE;
+        node->dq_count--;
+        pthread_mutex_unlock(&node->dq_mutex);
 
-        V4l2NodeContext *node = req.node;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        ts.tv_sec += 2; // Bounded under the Broker's 4-second reply timer
+
         pthread_mutex_lock(&node->mutex);
         int idx = -1;
-        while (node->is_streaming) {
+        int timed_out = 0;
+        while (node->is_streaming && !__atomic_load_n(&node->work_stopping, __ATOMIC_ACQUIRE)) {
             for (int i = 0; i < (int)node->buffer_count; i++) {
                 int candidate = (node->next_read_idx + i) % (int)node->buffer_count;
                 if (node->buffer_state[candidate] == 2) {
@@ -578,27 +621,40 @@ static void* persistent_dqbuf_worker(void* arg) {
                 }
             }
             if (idx != -1) break;
-            pthread_cond_wait(&node->cond, &node->mutex);
+            if (pthread_cond_timedwait(&node->cond, &node->mutex, &ts) == ETIMEDOUT) {
+                timed_out = 1;
+                break;
+            }
         }
 
+        int send_eagain = 0;
         if (idx != -1) {
             node->buffer_state[idx] = 0;
-            req.buf.index = (uint32_t)idx;
-            req.buf.bytesused = node->buffer_bytesused[idx];
-            req.buf.length = node->buffer_lengths[idx];
-            req.buf.flags = V4L2_BUF_FLAG_MAPPED | V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
-            req.buf.sequence = node->buffer_sequence[idx];
-            req.buf.timestamp_ns = node->buffer_timestamp[idx];
+            item.buf.index = (uint32_t)idx;
+            item.buf.bytesused = node->buffer_bytesused[idx];
+            item.buf.length = node->buffer_lengths[idx];
+            item.buf.flags = V4L2_BUF_FLAG_MAPPED | V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+            item.buf.sequence = node->buffer_sequence[idx];
+            item.buf.timestamp_ns = node->buffer_timestamp[idx];
+        } else if (timed_out && node->is_streaming &&
+                   !__atomic_load_n(&node->work_stopping, __ATOMIC_ACQUIRE)) {
+            send_eagain = 1;
         } else {
-            req.buf.length = 0xFFFFFFFF;
+            item.buf.length = 0xFFFFFFFF;
         }
         uint32_t node_idx = (uint32_t)node->node_index;
         pthread_mutex_unlock(&node->mutex);
 
-        bridge_provider_send_reply(req.channel, SUBSYSTEM_ID_V4L2, node_idx,
-                                   req.client_fd, 0, &req.buf, sizeof(IpcV4l2Buffer));
-        bridge_channel_release(req.channel);
+        if (send_eagain) {
+            bridge_provider_send_error(item.channel, SUBSYSTEM_ID_V4L2, node_idx,
+                                       item.client_fd, EAGAIN);
+        } else {
+            bridge_provider_send_reply(item.channel, SUBSYSTEM_ID_V4L2, node_idx,
+                                       item.client_fd, 0, &item.buf, sizeof(IpcV4l2Buffer));
+        }
+        bridge_channel_release(item.channel);
     }
+
     return NULL;
 }
 
@@ -606,49 +662,79 @@ void v4l2_queue_dqbuf_request(BridgeProviderChannel *channel, V4l2NodeContext *n
                               uint32_t client_fd, const IpcV4l2Buffer *buf) {
     if (!channel || !node || !buf) return;
 
+    IpcV4l2Buffer reply_buf = *buf;
+    int immediate_reply = 0;
+    uint32_t node_idx = 0;
+
+    pthread_mutex_lock(&node->mutex);
+    node_idx = (uint32_t)node->node_index;
+    if (!node->is_streaming || __atomic_load_n(&node->work_stopping, __ATOMIC_ACQUIRE)) {
+        reply_buf.length = 0xFFFFFFFF;
+        immediate_reply = 1;
+    } else {
+        for (int i = 0; i < (int)node->buffer_count; i++) {
+            int candidate = (node->next_read_idx + i) % (int)node->buffer_count;
+            if (node->buffer_state[candidate] == 2) {
+                node->next_read_idx = (candidate + 1) % (int)node->buffer_count;
+                node->buffer_state[candidate] = 0;
+                reply_buf.index = (uint32_t)candidate;
+                reply_buf.bytesused = node->buffer_bytesused[candidate];
+                reply_buf.length = node->buffer_lengths[candidate];
+                reply_buf.flags = V4L2_BUF_FLAG_MAPPED | V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+                reply_buf.sequence = node->buffer_sequence[candidate];
+                reply_buf.timestamp_ns = node->buffer_timestamp[candidate];
+                immediate_reply = 1;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&node->mutex);
+
+    if (immediate_reply) {
+        bridge_provider_send_reply(channel, SUBSYSTEM_ID_V4L2, node_idx,
+                                   client_fd, 0, &reply_buf, sizeof(IpcV4l2Buffer));
+        return;
+    }
+
     bridge_channel_retain(channel);
 
-    int overflow = 0;
-    pthread_mutex_lock(&g_dq_mutex);
-    if (g_dq_count < DQ_QUEUE_SIZE) {
-        g_dq_queue[g_dq_tail].channel = channel;
-        g_dq_queue[g_dq_tail].node = node;
-        g_dq_queue[g_dq_tail].client_fd = client_fd;
-        g_dq_queue[g_dq_tail].buf = *buf;
-
-        g_dq_tail = (g_dq_tail + 1) % DQ_QUEUE_SIZE;
-        g_dq_count++;
-        pthread_cond_signal(&g_dq_cond);
+    int reject_err = 0;
+    pthread_mutex_lock(&node->dq_mutex);
+    if (!node->in_use || __atomic_load_n(&node->work_stopping, __ATOMIC_ACQUIRE)) {
+        reject_err = ENODEV;
+    } else if (node->dq_count >= NODE_DQ_QUEUE_SIZE) {
+        LOGE("CRITICAL: Node %d DQBUF Queue Overflow! App is requesting frames too fast.", node->node_index);
+        reject_err = EBUSY;
     } else {
-        LOGE("CRITICAL: DQBUF Queue Overflow! App is requesting frames too fast.");
-        overflow = 1;
+        if (!node->dq_running) {
+            if (pthread_create(&node->dq_tid, NULL, node_dqbuf_worker_func, node) != 0) {
+                reject_err = ENOMEM;
+            } else {
+                node->dq_running = 1;
+            }
+        }
+        if (reject_err == 0) {
+            V4l2DqbufItem *slot = &node->dq_queue[node->dq_tail];
+            slot->channel = channel;
+            slot->client_fd = client_fd;
+            slot->buf = *buf;
+            node->dq_tail = (node->dq_tail + 1) % NODE_DQ_QUEUE_SIZE;
+            node->dq_count++;
+            pthread_cond_signal(&node->dq_cond);
+        }
     }
-    pthread_mutex_unlock(&g_dq_mutex);
+    pthread_mutex_unlock(&node->dq_mutex);
 
-    if (overflow) {
-        bridge_provider_send_error(channel, SUBSYSTEM_ID_V4L2, (uint32_t)node->node_index,
-                                   client_fd, EBUSY);
+    if (reject_err != 0) {
+        if (reject_err == ENODEV) {
+            reply_buf.length = 0xFFFFFFFF;
+            bridge_provider_send_reply(channel, SUBSYSTEM_ID_V4L2, node_idx,
+                                       client_fd, 0, &reply_buf, sizeof(IpcV4l2Buffer));
+        } else {
+            bridge_provider_send_error(channel, SUBSYSTEM_ID_V4L2, node_idx,
+                                       client_fd, reject_err);
+        }
         bridge_channel_release(channel);
-    }
-}
-
-void v4l2_start_worker(void) {
-    if (!g_worker_running) {
-        g_worker_running = 1;
-        g_dq_head = 0;
-        g_dq_tail = 0;
-        g_dq_count = 0;
-        pthread_create(&g_worker_tid, NULL, persistent_dqbuf_worker, NULL);
-    }
-}
-
-void v4l2_stop_worker(void) {
-    if (g_worker_running) {
-        pthread_mutex_lock(&g_dq_mutex);
-        g_worker_running = 0;
-        pthread_cond_broadcast(&g_dq_cond);
-        pthread_mutex_unlock(&g_dq_mutex);
-        pthread_join(g_worker_tid, NULL);
     }
 }
 

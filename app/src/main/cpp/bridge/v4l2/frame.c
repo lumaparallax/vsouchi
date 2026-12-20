@@ -391,11 +391,7 @@ JNIEXPORT jobject JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_V4l2Bridge_na
     return ANativeWindow_toSurface(env, native_window);
 }
 
-JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_V4l2Bridge_nativeDestroyImageReader(
-        JNIEnv *env, jobject thiz, jint node_index) {
-    (void)env;
-    (void)thiz;
-    V4l2NodeContext *node = v4l2_find_node_by_index((int)node_index);
+void v4l2_destroy_reader(V4l2NodeContext *node) {
     if (!node) return;
 
     pthread_mutex_lock(&node->reader_mutex);
@@ -409,4 +405,11 @@ JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_V4l2Bridge_nativ
         node->temp_i420_size = 0;
     }
     pthread_mutex_unlock(&node->reader_mutex);
+}
+
+JNIEXPORT void JNICALL Java_io_github_lumaparallax_vsouchi_v4l2_V4l2Bridge_nativeDestroyImageReader(
+        JNIEnv *env, jobject thiz, jint node_index) {
+    (void)env;
+    (void)thiz;
+    v4l2_destroy_reader(v4l2_find_node_by_index((int)node_index));
 }

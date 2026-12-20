@@ -21,10 +21,6 @@
 #include "vsouchi_ipc.h"
 #include "vsouchi_v4l2.h"
 
-void *v4l2_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset) {
-    return mmap64(addr, length, prot, flags, fd, (off64_t)offset);
-}
-
 static int get_udev_data_minor(const char *path, int *out_minor) {
     if (!path) return 0;
     const char *p = NULL;

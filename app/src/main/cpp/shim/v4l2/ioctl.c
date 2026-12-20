@@ -56,8 +56,6 @@
 
 #define CHECK_ARG(arg) do { if (!(arg)) { errno = EFAULT; return -1; } } while (0)
 
-extern int g_vsouchi_fd_flags[MAX_SHIM_FDS];
-
 typedef struct {
     uint32_t id;
     uint32_t flags;

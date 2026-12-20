@@ -414,13 +414,11 @@ void bridge_unregister_provider(BridgeProviderChannel *channel) {
     for (int i = 0; i < MAX_BRIDGE_PROVIDERS; i++) {
         if (g_channels[i] == channel) {
             g_channels[i] = NULL;
+            channel->active = 0;
             was_in_registry = 1;
+            // Registry ref is transferred locally and released after ops->cleanup
             break;
         }
-    }
-    if (was_in_registry) {
-        channel->active = 0;
-        channel->refcount--; // drop registry ref
     }
     pthread_mutex_unlock(&g_providers_mutex);
 
@@ -440,9 +438,8 @@ void bridge_unregister_provider(BridgeProviderChannel *channel) {
         if (channel->ops && channel->ops->cleanup) {
             channel->ops->cleanup(channel);
         }
+        bridge_channel_release(channel); // drop registry ref; caller retains its own ref
     }
-
-    bridge_channel_release(channel); // drop caller ref
 }
 
 static void handle_provider_reset(uint32_t provider_id, int32_t reason_status) {

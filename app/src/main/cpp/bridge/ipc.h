@@ -10,8 +10,6 @@
 #include <stdint.h>
 #include "vsouchi_ipc.h"
 
-int send_single_fd(int socket, int fd_to_send);
-
 int send_ctrl_msg_with_fd(int socket, const IpcCtrlHeader *hdr,
                           const void *payload, uint32_t payload_size,
                           int fd_to_send);

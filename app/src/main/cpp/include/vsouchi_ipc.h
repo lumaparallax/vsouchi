@@ -38,8 +38,6 @@
 #define CMD_DISCONNECT           0x1D
 #define CMD_POLL                 0x21
 
-#define BROKER_NACK_EBUSY        0xEE
-
 typedef struct {
     uint32_t msg_type;
     uint32_t flags;

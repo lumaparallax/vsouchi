@@ -6,6 +6,7 @@
 // Provider-scoped routing loop for shim clients. Enforces manager policy and forwards IPC frames.
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/uio.h>
@@ -108,7 +109,7 @@ void* clerk_thread_func(void* arg) {
             const void *payload = buf + sizeof(uint32_t);
             size_t payload_len = (size_t)n - sizeof(uint32_t);
 
-            if (!node->active) {
+            if (!broker_node_is_live(node)) {
                 int32_t enodev = -ENODEV;
                 ssize_t ignored = write(client_fd, &enodev, sizeof(int32_t));
                 (void)ignored;
@@ -211,8 +212,9 @@ void* clerk_thread_func(void* arg) {
                 reset_desc.provider_id = prov->provider_id;
                 snprintf(reset_desc.name, sizeof(reset_desc.name), "%s", prov->name);
 
-                broker_registry_unregister_provider(prov->provider_id);
-                broker_send_ctrl_event(CTRL_RESET_PROVIDER, -ETIMEDOUT, &reset_desc, sizeof(reset_desc));
+                if (broker_registry_on_provider_disconnect(prov)) {
+                    broker_send_ctrl_event(CTRL_RESET_PROVIDER, -ETIMEDOUT, &reset_desc, sizeof(reset_desc));
+                }
                 broker_registry_release_provider(prov);
 
                 int32_t etimedout = -ETIMEDOUT;
